@@ -356,6 +356,93 @@
   <script>
     const FOLDERS = {{.FoldersJSON}};
     const REPO    = "{{.Repo}}";
+
+    // ── combined folders ──────────────────────────────────────────────────────
+    // A folder whose lines all sit in charted subfolders ships without a chart
+    // of its own (see pickFolders in Go): it is rebuilt here as their sum.
+    // Graphed authors sum exactly: every folder graphs its authors in the same
+    // whole-repo order up to --max-graph, so an author graphed in the sum is
+    // graphed in each subfolder too. Tail authors carry no series, so their
+    // peak stays unknown unless every subfolder happens to graph them.
+    (() => {
+      const root = FOLDERS[0].chart;
+      const len  = root.labels.length;
+      const key  = name => name.trim().toLowerCase();
+      const rank = new Map();
+      root.datasets.forEach(ds => rank.set(key(ds.label), rank.size));
+      (root.members || []).forEach(m => rank.set(key(m.name), rank.size));
+      // --max-graph isn't embedded, but the root shows whether it was reached.
+      const cap  = root.members && root.members.length ? root.datasets.length : Infinity;
+      const date = i => root.labels[i].slice(0, 10);
+
+      function combine(parts) {
+        const totalAbs = new Array(len).fill(0);
+        const authors  = new Map(); // normalised name → running sum
+        const author = (name, email) => {
+          let a = authors.get(key(name));
+          if (!a) authors.set(key(name), a = {
+            name, emails: new Set(), abs: new Array(len).fill(0), style: null, tail: [],
+          });
+          email.split(', ').forEach(e => e && a.emails.add(e));
+          return a;
+        };
+        for (const c of parts) {
+          for (let i = 0; i < len; i++) totalAbs[i] += c.totalAbs[i] || 0;
+          for (const ds of c.datasets) {
+            const a = author(ds.label, ds.email);
+            a.style = a.style || ds;
+            for (let i = 0; i < len; i++) a.abs[i] += ds.absData[i] || 0;
+          }
+          for (const m of c.members || []) author(m.name, m.email).tail.push(m);
+        }
+
+        const datasets = [], members = [];
+        const ordered = [...authors.entries()]
+          .sort((x, y) => (rank.get(x[0]) ?? 1e9) - (rank.get(y[0]) ?? 1e9));
+        ordered.forEach(([, a], pos) => {
+          const email = [...a.emails].sort().join(', ');
+          const pct = a.abs.map((v, i) => totalAbs[i] > 0 ? v / totalAbs[i] * 100 : 0);
+          if (pos < cap && !a.tail.length) {
+            datasets.push({ ...a.style, label: a.name, email, absData: a.abs, pctData: pct });
+            return;
+          }
+          // Same first/last rules as Go's members (chart.go); the tail
+          // entries only refine them.
+          let first = '', last = '', prev = 0, peak = 0, peakShare = 0;
+          for (let i = 0; i < len; i++) {
+            const v = a.abs[i];
+            if (v > 0 && !first) first = date(i);
+            if (v > prev) last = date(i);
+            peak = Math.max(peak, v);
+            peakShare = Math.max(peakShare, pct[i]);
+            prev = v;
+          }
+          for (const m of a.tail) {
+            if (m.firstDate && (!first || m.firstDate < first)) first = m.firstDate;
+            if (m.lastDate && m.lastDate > last) last = m.lastDate;
+          }
+          const exact = !a.tail.length;
+          members.push({
+            name: a.name, email,
+            finalLines: a.abs[len - 1] + a.tail.reduce((s, m) => s + m.finalLines, 0),
+            peakLines:  exact ? peak : null,
+            peakShare:  exact ? peakShare : null,
+            firstDate:  first, lastDate: last,
+          });
+        });
+        return { labels: root.labels, datasets, totalAbs, members };
+      }
+
+      for (const f of FOLDERS) {
+        if (!f.combined) continue;
+        // Charts can nest: only the outermost ones inside f add up to f.
+        const inside = FOLDERS.filter(p => !p.combined && p.path.startsWith(f.path + '/'));
+        f.chart = combine(inside
+          .filter(p => !inside.some(q => p.path.startsWith(q.path + '/')))
+          .map(p => p.chart));
+      }
+    })();
+
     let DATA = FOLDERS[0].chart;
     let mode  = 'abs';
     let xMode = 'commits'; // 'commits' (even spacing) | 'time' (linear calendar)
@@ -1462,7 +1549,6 @@
       const totalNow = DATA.totalAbs ? DATA.totalAbs[last] :
         DATA.datasets.reduce((s, d) => s + (d.absData[last] || 0), 0);
       const finalPct = totalNow > 0 ? m.finalLines / totalNow * 100 : 0;
-      const peakPct  = m.peakShare || 0;
 
       document.getElementById('panel-color-bar').style.background = '#64748b';
       document.getElementById('panel-name').textContent  = m.name;
@@ -1470,8 +1556,9 @@
       document.getElementById('panel-stats').innerHTML =
         stat(fmtLines(m.finalLines), 'current lines') +
         stat(fmtPct(finalPct),       'current share') +
-        stat(fmtLines(m.peakLines),  'peak lines') +
-        stat(fmtPct(peakPct),        'peak share') +
+        // null in a combined folder: the subfolders' peaks don't add up.
+        stat(m.peakLines == null ? '—' : fmtLines(m.peakLines), 'peak lines') +
+        stat(m.peakShare == null ? '—' : fmtPct(m.peakShare),   'peak share') +
         stat(m.firstDate || '—',     'first commit', true) +
         stat(m.lastDate  || '—',     'last commit',  true);
       document.getElementById('panel-sparkline-wrap').style.display = 'none';

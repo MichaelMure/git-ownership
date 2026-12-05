@@ -97,7 +97,7 @@ and no `--exclude` or `--exclude-regex`. Negation (`!pattern`) is not supported.
 | `--output`         | `<reponame>.html` | Output file path                                                             |
 | `--max-points`     | `1000`            | Max chart data points — commits are strided to fit (0 = record every commit) |
 | `--max-graph`      | `50`              | Max authors included as individual chart datasets (0 = all)                  |
-| `--folder`         | `10`              | Number of sub-folders to break down (0 = whole repo only)                    |
+| `--folder`         | `10`              | Number of sub-folders to break down (0 = whole repo only); see below         |
 | `--workers`        | num CPUs          | Parallel `git log` workers                                                   |
 | `--include`        | _(all)_           | Only track paths matching this pattern (repeatable)                          |
 | `--exclude`        | _(none)_          | Exclude paths matching this pattern (repeatable, e.g. `vendor/`)             |
@@ -112,5 +112,8 @@ internet access required.
 - **Click** a band or legend entry to open the author panel (stats + sparkline)
 - **Toggle** between Line Count / % Share and Commits / Time x-axis
 - **Bands slider** controls how many authors get individual colored bands; the rest are grouped into Others — click any Others member for their individual sparkline
-- **Folder dropdown** (when `--folder` > 0) switches between whole-repo and per-folder breakdowns
+- **Folder dropdown** (when `--folder` > 0) switches between whole-repo and per-folder breakdowns.
+  Folders are chosen at any depth by lines of code: each one counts for what it adds to the folder
+  above it, so big folders get broken down before small ones are shown. A folder whose lines all
+  sit in broken-down subfolders is offered too, as their sum, at no cost in file size
 - **Search** by name or email to jump to any author

@@ -17,13 +17,17 @@ type Snapshot struct {
 
 // folderData is one entry in the per-folder chart array embedded in the HTML.
 type folderData struct {
-	Path  string    `json:"path"`
-	Chart chartData `json:"chart"`
+	Path  string     `json:"path"`
+	Chart *chartData `json:"chart,omitempty"` // nil for a combined folder
+	// Combined folders carry no chart: the page sums the charts of the
+	// folders below them (see pickFolders).
+	Combined bool `json:"combined,omitempty"`
 }
 
 // buildAllFolderData builds chart data for "/" (whole repo) followed by one
-// entry per selected directory, in the order provided by selectedDirs.
-func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBands int, selectedDirs []string) []folderData {
+// entry per selected directory, in the order provided by selectedDirs, then
+// one chartless entry per combined directory.
+func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBands int, selectedDirs, combinedDirs []string) []folderData {
 	// Compute a stable global author ranking from the root-level snapshots so
 	// that every folder uses the same dataset order and palette colours.
 	displayName := func(email string) string {
@@ -55,9 +59,8 @@ func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBand
 		globalRank[nt.name] = i
 	}
 
-	folders := []folderData{
-		{Path: "/", Chart: buildChart(snaps, emailToName, maxBands, globalRank)},
-	}
+	rootChart := buildChart(snaps, emailToName, maxBands, globalRank)
+	folders := []folderData{{Path: "/", Chart: &rootChart}}
 	for _, dir := range selectedDirs {
 		dirSnaps := make([]Snapshot, len(snaps))
 		for i, s := range snaps {
@@ -68,10 +71,11 @@ func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBand
 			}
 			dirSnaps[i] = Snapshot{Label: s.Label, Totals: totals, Total: total}
 		}
-		folders = append(folders, folderData{
-			Path:  dir,
-			Chart: buildChart(dirSnaps, emailToName, maxBands, globalRank),
-		})
+		chart := buildChart(dirSnaps, emailToName, maxBands, globalRank)
+		folders = append(folders, folderData{Path: dir, Chart: &chart})
+	}
+	for _, dir := range combinedDirs {
+		folders = append(folders, folderData{Path: dir, Combined: true})
 	}
 	return folders
 }
@@ -213,7 +217,7 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 	ds := make([]chartDataset, 0, len(groups))
 	nextUnranked := len(globalRank)
 	for _, g := range groups {
-		rank, ok := globalRank[g.name]
+		rank, ok := globalRank[normalise(g.name)]
 		if !ok {
 			rank = nextUnranked
 			nextUnranked++

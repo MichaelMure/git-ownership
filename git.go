@@ -5,9 +5,10 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"os/exec"
-	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -34,117 +35,32 @@ type CommitMeta struct {
 	Date        time.Time
 }
 
-// selectFolders returns the paths of the n folders that best represent the
-// repo's structure, using greedy tree expansion: start from root-level
-// directories and repeatedly expand the largest into its children until n
-// candidates are found. File count proxies for line count (fast, no blame).
-// selectFolders returns selected folder paths and their file counts (proxy for size).
-func selectFolders(repo, branch string, n int, filter *pathFilter) ([]string, map[string]int, int, error) {
-	out, err := gitCmd(repo, "ls-tree", "-r", "--name-only", branch)
+// selectFolders chooses up to n folders to chart, from the tree of branch
+// (see pickFolders). Lines are counted with git grep, which leaves binary
+// files out, as the line ownership does.
+func selectFolders(repo, branch string, n int, filter *pathFilter) (folderSelection, error) {
+	out, err := gitCmd(repo, "grep", "-z", "-I", "-c", "", branch, "--")
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		out, err = nil, nil // no text file at all
+	}
 	if err != nil {
-		return nil, nil, 0, err
+		return folderSelection{}, err
 	}
-
-	// dirCount[p]    = number of files recursively under p
-	// dirChildren[p] = set of direct child directory paths of p
-	// "" represents the repo root (parent of root-level dirs)
-	dirCount := make(map[string]int)
-	dirChildren := make(map[string]map[string]struct{})
-	totalFiles := 0
-
-	for file := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
-		if file == "" {
+	// Each line is "<branch>:<path>\x00<count>".
+	var files []fileLines
+	for line := range strings.SplitSeq(string(out), "\n") {
+		path, count, ok := strings.Cut(strings.TrimPrefix(line, branch+":"), "\x00")
+		if !ok {
 			continue
 		}
-		parts := strings.Split(file, "/")
-		// Skip files inside hidden directories (any component starting with ".").
-		hidden := false
-		for _, p := range parts[:len(parts)-1] {
-			if strings.HasPrefix(p, ".") {
-				hidden = true
-				break
-			}
+		lines, err := strconv.Atoi(count)
+		if err != nil {
+			return folderSelection{}, fmt.Errorf("git grep: unexpected count in %q", line)
 		}
-		if hidden {
-			continue
-		}
-		if filter.excluded(file) {
-			continue
-		}
-		totalFiles++
-		for depth := 1; depth < len(parts); depth++ {
-			dir := strings.Join(parts[:depth], "/")
-			parent := ""
-			if depth > 1 {
-				parent = strings.Join(parts[:depth-1], "/")
-			}
-			dirCount[dir]++
-			if dirChildren[parent] == nil {
-				dirChildren[parent] = make(map[string]struct{})
-			}
-			dirChildren[parent][dir] = struct{}{}
-		}
+		files = append(files, fileLines{path, lines})
 	}
-
-	type entry struct {
-		path  string
-		count int
-	}
-
-	// Initialise with root-level directories.
-	var candidates []entry
-	for d := range dirChildren[""] {
-		candidates = append(candidates, entry{d, dirCount[d]})
-	}
-
-	// Greedily expand the largest candidate that still has children.
-	// Stopping condition when we already have n candidates: stop unless the
-	// largest is more than 3× the second-largest (lopsided distribution).
-	// This expands extreme outliers while leaving balanced sets alone — e.g.
-	// t/(2458) vs Documentation/(974) is only 2.5× so it stays unexpanded,
-	// but t/(10000) vs everything-else/(100) is 100× so t/ gets drilled into.
-	const lopsidedFactor = 3
-	for {
-		sort.Slice(candidates, func(i, j int) bool { return candidates[i].count > candidates[j].count })
-		if len(candidates) >= n {
-			// Stop unless the distribution is lopsided.
-			if len(candidates) < 2 || candidates[0].count <= candidates[1].count*lopsidedFactor {
-				break
-			}
-		}
-		expanded := false
-		for i, c := range candidates {
-			children := dirChildren[c.path]
-			if len(children) == 0 {
-				continue // leaf, try next
-			}
-			// Replace c with its direct children.
-			merged := make([]entry, 0, len(candidates)-1+len(children))
-			merged = append(merged, candidates[:i]...)
-			merged = append(merged, candidates[i+1:]...)
-			for child := range children {
-				merged = append(merged, entry{child, dirCount[child]})
-			}
-			candidates = merged
-			expanded = true
-			break
-		}
-		if !expanded {
-			break // all candidates are leaf directories
-		}
-	}
-
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].count > candidates[j].count })
-	if len(candidates) > n {
-		candidates = candidates[:n]
-	}
-	result := make([]string, len(candidates))
-	fileCounts := make(map[string]int, len(candidates))
-	for i, c := range candidates {
-		result[i] = c.path
-		fileCounts[c.path] = c.count
-	}
-	return result, fileCounts, totalFiles, nil
+	return pickFolders(files, n, filter), nil
 }
 
 // getHashes returns all commit hashes oldest-first.
@@ -229,24 +145,24 @@ func parseHunk(b []byte) (oldStart, oldCount, newCount int) {
 
 // ── per-chunk worker ──────────────────────────────────────────────────────────
 
-// fetchChunk runs one git log -p process covering endHash (inclusive) but
-// excluding excludeHash and its ancestors (empty string = no exclusion).
-// Parsed commits are sent on the returned channel; channel is closed on finish.
-func fetchChunk(repo, endHash, excludeHash string) <-chan parsedCommit {
+// fetchChunk runs one git log -p process over exactly the given commits, in
+// that order. Parsed commits are sent on the returned channel; channel is
+// closed on finish.
+//
+// The commits are passed explicitly rather than as a range: with merges, the
+// commits reachable from the end of a chunk but not from the end of the
+// previous one are not that slice of the list, so ranges overlap.
+func fetchChunk(repo string, hashes []string) <-chan parsedCommit {
 	ch := make(chan parsedCommit, 64)
 	go func() {
 		defer close(ch)
-		args := []string{
-			"log",
+		cmd := exec.Command("git", "log",
 			"--format=%x00%H%x09%P%x09%ae%x09%an%x09%aI",
-			"-p", "-U0", "--reverse", "--find-renames", "--no-color",
-			endHash,
-		}
-		if excludeHash != "" {
-			args = append(args, "--not", excludeHash)
-		}
-		cmd := exec.Command("git", args...)
+			"-p", "-U0", "--find-renames", "--no-color",
+			"--no-walk=unsorted", "--stdin",
+		)
 		cmd.Dir = repo
+		cmd.Stdin = strings.NewReader(strings.Join(hashes, "\n") + "\n")
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			return
@@ -372,13 +288,10 @@ func applyEvents(state *State, author string, events []diffEvent) {
 
 // ── parallel coordinator ──────────────────────────────────────────────────────
 
-// streamLog splits history into workers chunks, fetches them concurrently,
-// and applies commits in order via fn. State is mutated synchronously.
-func streamLog(repo, branch string, workers int, state *State, fn func(CommitMeta) error) error {
-	hashes, err := getHashes(repo, branch)
-	if err != nil {
-		return err
-	}
+// streamLog splits hashes (oldest first, see getHashes) into workers chunks,
+// fetches them concurrently, and applies commits in order via fn. State is
+// mutated synchronously.
+func streamLog(repo string, hashes []string, workers int, state *State, fn func(CommitMeta) error) error {
 	if len(hashes) == 0 {
 		return nil
 	}
@@ -391,29 +304,16 @@ func streamLog(repo, branch string, workers int, state *State, fn func(CommitMet
 	}
 
 	// Split hashes into workers chunks; last chunk absorbs the remainder.
-	chunkSize := len(hashes) / workers
-	type chunk struct {
-		endHash     string
-		excludeHash string // last hash of previous chunk, or ""
-	}
-	chunks := make([]chunk, workers)
-	for k := range chunks {
-		end := (k+1)*chunkSize - 1
-		if k == workers-1 {
-			end = len(hashes) - 1
-		}
-		exclude := ""
-		if k > 0 {
-			exclude = hashes[k*chunkSize-1]
-		}
-		chunks[k] = chunk{endHash: hashes[end], excludeHash: exclude}
-	}
-
 	// Launch all workers now so git processes overlap with each other
 	// and with our application work.
+	chunkSize := len(hashes) / workers
 	channels := make([]<-chan parsedCommit, workers)
-	for k, c := range chunks {
-		channels[k] = fetchChunk(repo, c.endHash, c.excludeHash)
+	for k := range channels {
+		end := (k + 1) * chunkSize
+		if k == workers-1 {
+			end = len(hashes)
+		}
+		channels[k] = fetchChunk(repo, hashes[k*chunkSize:end])
 	}
 
 	// Apply chunks in order.

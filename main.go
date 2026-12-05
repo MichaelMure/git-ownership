@@ -87,22 +87,20 @@ Examples:
 	fmt.Printf("Workers    : %d\n", *workersFlag)
 
 	// 1. Pre-scan repo tree to select folders to break down (file count as proxy).
-	var selectedDirs []string
-	var selectedFileCounts map[string]int
-	var totalFiles int
+	var folderSel folderSelection
 	if *folderFlag > 0 {
 		fmt.Print("Folders    : scanning… ")
 		var dirErr error
-		selectedDirs, selectedFileCounts, totalFiles, dirErr = selectFolders(absRepo, *branchFlag, *folderFlag, filter)
+		folderSel, dirErr = selectFolders(absRepo, *branchFlag, *folderFlag, filter)
 		if dirErr != nil {
 			fmt.Printf("\rFolders    : (skipped: %v)\n", dirErr)
-			selectedDirs = nil
+			folderSel = folderSelection{}
 		}
 	}
 
 	// Print selected folders as a Unicode tree with file counts (available immediately).
-	if len(selectedDirs) > 0 {
-		fmt.Printf("\rFolders    : \033[1;36m/\033[0m  %d files\n", totalFiles)
+	if len(folderSel.Dirs) > 0 {
+		fmt.Printf("\rFolders    : \033[1;36m/\033[0m  %d lines\n", folderSel.TotalLines)
 
 		// Build the full node set: selected dirs + all their ancestor directories,
 		// so the tree has no gaps and renders correctly.
@@ -110,11 +108,12 @@ Examples:
 			path     string
 			name     string
 			depth    int
-			files    int
+			lines    int
 			selected bool
+			combined bool
 		}
 		nodeMap := make(map[string]*treeNode)
-		for _, d := range selectedDirs {
+		for _, d := range folderSel.Dirs {
 			parts := strings.Split(d, "/")
 			for depth := range parts {
 				path := strings.Join(parts[:depth+1], "/")
@@ -123,7 +122,11 @@ Examples:
 				}
 			}
 			nodeMap[d].selected = true
-			nodeMap[d].files = selectedFileCounts[d]
+			nodeMap[d].lines = folderSel.Lines[d]
+		}
+		for _, d := range folderSel.Combined {
+			nodeMap[d].combined = true
+			nodeMap[d].lines = folderSel.Lines[d]
 		}
 		nodes := make([]*treeNode, 0, len(nodeMap))
 		for _, n := range nodeMap {
@@ -177,16 +180,19 @@ Examples:
 			if isLastSibling(i) {
 				connector = "└── "
 			}
-			if n.selected {
-				fmt.Printf("             %s%s\033[1;36m%s/\033[0m  %d files\n", prefix.String(), connector, n.name, n.files)
-			} else {
+			switch {
+			case n.selected:
+				fmt.Printf("             %s%s\033[1;36m%s/\033[0m  %d lines\n", prefix.String(), connector, n.name, n.lines)
+			case n.combined:
+				fmt.Printf("             %s%s\033[1;36m%s/\033[0m  %d lines  \033[1;33mcombined\033[0m\n", prefix.String(), connector, n.name, n.lines)
+			default:
 				fmt.Printf("             %s%s%s/\n", prefix.String(), connector, n.name)
 			}
 		}
 	}
 
-	trackDirs := make(map[string]bool, len(selectedDirs))
-	for _, d := range selectedDirs {
+	trackDirs := make(map[string]bool, len(folderSel.Dirs))
+	for _, d := range folderSel.Dirs {
 		trackDirs[d] = true
 	}
 
@@ -218,7 +224,7 @@ Examples:
 	start := time.Now()
 	i := 0
 
-	if err := streamLog(absRepo, *branchFlag, *workersFlag, state, func(c CommitMeta) error {
+	if err := streamLog(absRepo, hashes, *workersFlag, state, func(c CommitMeta) error {
 		if c.AuthorName != "" {
 			emailToName[c.AuthorEmail] = c.AuthorName
 		}
@@ -251,7 +257,7 @@ Examples:
 	fmt.Printf("Snapshots  : %d\n", len(snaps))
 
 	// 5. Build per-folder chart data and render HTML.
-	folders := buildAllFolderData(snaps, emailToName, *maxGraphFlag, selectedDirs)
+	folders := buildAllFolderData(snaps, emailToName, *maxGraphFlag, folderSel.Dirs, folderSel.Combined)
 	vars := buildTemplateVars(filepath.Base(absRepo), *branchFlag, total, snaps, folders)
 	renderHTML(outFile, vars)
 
