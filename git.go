@@ -8,12 +8,9 @@ import (
 	"fmt"
 	"os/exec"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
-
-const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 func gitCmd(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", args...)
@@ -37,19 +34,6 @@ type CommitMeta struct {
 	Date        time.Time
 }
 
-// commitCount returns the number of commits reachable from branch.
-func commitCount(repo, branch string) (int, error) {
-	out, err := gitCmd(repo, "rev-list", "--count", branch)
-	if err != nil {
-		return 0, err
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil {
-		return 0, fmt.Errorf("rev-list --count: unexpected output %q", out)
-	}
-	return n, nil
-}
-
 // selectFolders returns the paths of the n folders that best represent the
 // repo's structure, using greedy tree expansion: start from root-level
 // directories and repeatedly expand the largest into its children until n
@@ -64,11 +48,11 @@ func selectFolders(repo, branch string, n int, filter *pathFilter) ([]string, ma
 	// dirCount[p]    = number of files recursively under p
 	// dirChildren[p] = set of direct child directory paths of p
 	// "" represents the repo root (parent of root-level dirs)
-	dirCount    := make(map[string]int)
+	dirCount := make(map[string]int)
 	dirChildren := make(map[string]map[string]struct{})
-	totalFiles  := 0
+	totalFiles := 0
 
-	for _, file := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for file := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		if file == "" {
 			continue
 		}
@@ -89,7 +73,7 @@ func selectFolders(repo, branch string, n int, filter *pathFilter) ([]string, ma
 		}
 		totalFiles++
 		for depth := 1; depth < len(parts); depth++ {
-			dir    := strings.Join(parts[:depth], "/")
+			dir := strings.Join(parts[:depth], "/")
 			parent := ""
 			if depth > 1 {
 				parent = strings.Join(parts[:depth-1], "/")

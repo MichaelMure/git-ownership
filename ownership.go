@@ -87,7 +87,6 @@ func insertAt(segs []Seg, pos int, author string, count int) []Seg {
 	return mergeSegs(out)
 }
 
-
 // State is the full ownership picture of the repo at a point in time.
 //
 // Files excluded by the filter are still replayed into Untracked, but don't

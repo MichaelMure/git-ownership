@@ -40,7 +40,7 @@ func renderHTML(outFile string, vars tplVars) {
 	}
 }
 
-func buildTemplateVars(repo, branch, outFile string, total int, snaps []Snapshot, folders []folderData) tplVars {
+func buildTemplateVars(repo, branch string, total int, snaps []Snapshot, folders []folderData) tplVars {
 	jsonBytes, err := json.Marshal(folders)
 	if err != nil {
 		log.Fatalf("json marshal: %v", err)

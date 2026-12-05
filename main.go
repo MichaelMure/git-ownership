@@ -116,7 +116,7 @@ Examples:
 		nodeMap := make(map[string]*treeNode)
 		for _, d := range selectedDirs {
 			parts := strings.Split(d, "/")
-			for depth := 0; depth < len(parts); depth++ {
+			for depth := range parts {
 				path := strings.Join(parts[:depth+1], "/")
 				if _, exists := nodeMap[path]; !exists {
 					nodeMap[path] = &treeNode{path: path, name: parts[depth], depth: depth}
@@ -165,12 +165,12 @@ Examples:
 		}
 
 		for i, n := range nodes {
-			prefix := ""
+			var prefix strings.Builder
 			for level := 0; level < n.depth; level++ {
 				if hasLaterSiblingAt(i, level) {
-					prefix += "│   "
+					prefix.WriteString("│   ")
 				} else {
-					prefix += "    "
+					prefix.WriteString("    ")
 				}
 			}
 			connector := "├── "
@@ -178,9 +178,9 @@ Examples:
 				connector = "└── "
 			}
 			if n.selected {
-				fmt.Printf("             %s%s\033[1;36m%s/\033[0m  %d files\n", prefix, connector, n.name, n.files)
+				fmt.Printf("             %s%s\033[1;36m%s/\033[0m  %d files\n", prefix.String(), connector, n.name, n.files)
 			} else {
-				fmt.Printf("             %s%s%s/\n", prefix, connector, n.name)
+				fmt.Printf("             %s%s%s/\n", prefix.String(), connector, n.name)
 			}
 		}
 	}
@@ -252,7 +252,7 @@ Examples:
 
 	// 5. Build per-folder chart data and render HTML.
 	folders := buildAllFolderData(snaps, emailToName, *maxGraphFlag, selectedDirs)
-	vars := buildTemplateVars(filepath.Base(absRepo), *branchFlag, outFile, total, snaps, folders)
+	vars := buildTemplateVars(filepath.Base(absRepo), *branchFlag, total, snaps, folders)
 	renderHTML(outFile, vars)
 
 	fmt.Printf("Output     : %s\n", outFile)
