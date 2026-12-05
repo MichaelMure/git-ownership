@@ -4,6 +4,8 @@ package main
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -53,7 +55,12 @@ func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBand
 	for name, total := range nameTotals {
 		ranked = append(ranked, nameTotal{name, total})
 	}
-	sort.Slice(ranked, func(i, j int) bool { return ranked[i].total > ranked[j].total })
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].total != ranked[j].total {
+			return ranked[i].total > ranked[j].total
+		}
+		return ranked[i].name < ranked[j].name // stable output across runs
+	})
 	globalRank := make(map[string]int, len(ranked))
 	for i, nt := range ranked {
 		globalRank[nt.name] = i
@@ -175,7 +182,10 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 		total  int // sum of emailTotals across group
 	}
 	nameToGroup := make(map[string]*group)
-	for email, t := range emailTotals {
+	// In email order, so that the group's name, taken from its first email,
+	// is the same on every run.
+	for _, email := range slices.Sorted(maps.Keys(emailTotals)) {
+		t := emailTotals[email]
 		name := displayName(email)
 		key := normalise(name)
 		g, ok := nameToGroup[key]

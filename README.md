@@ -95,10 +95,10 @@ and no `--exclude` or `--exclude-regex`. Negation (`!pattern`) is not supported.
 |--------------------|-------------------|------------------------------------------------------------------------------|
 | `--branch`         | `HEAD`            | Branch/ref to analyse                                                        |
 | `--output`         | `<reponame>.html` | Output file path                                                             |
-| `--max-points`     | `1000`            | Max chart data points — commits are strided to fit (0 = record every commit) |
+| `--max-points`     | `1000`            | Max chart data points, along the main line (0 = all; see below)              |
 | `--max-graph`      | `50`              | Max authors included as individual chart datasets (0 = all)                  |
 | `--folder`         | `10`              | Number of sub-folders to break down (0 = whole repo only); see below         |
-| `--workers`        | num CPUs          | Parallel `git log` workers                                                   |
+| `--workers`        | num CPUs          | Parallel `git diff-tree` workers                                             |
 | `--include`        | _(all)_           | Only track paths matching this pattern (repeatable)                          |
 | `--exclude`        | _(none)_          | Exclude paths matching this pattern (repeatable, e.g. `vendor/`)             |
 | `--exclude-regex`  | _(none)_          | Exclude file paths matching this regex (repeatable, e.g. `^vendor/`)         |
@@ -117,3 +117,12 @@ internet access required.
   above it, so big folders get broken down before small ones are shown. A folder whose lines all
   sit in broken-down subfolders is offered too, as their sum, at no cost in file size
 - **Search** by name or email to jump to any author
+
+### How lines are attributed
+
+Every commit is replayed, side branches included. A line belongs to the author
+of the commit that last changed it, as `git blame` sees it: a merge keeps the
+owner of each line it takes from a branch, and its own author gets only the
+lines found in none of them, such as conflict resolutions. The chart follows
+the main line, the first parents from the tip of `--branch`, where work done on
+a side branch shows up once it is merged.

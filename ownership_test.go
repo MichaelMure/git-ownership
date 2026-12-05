@@ -16,29 +16,29 @@ func TestRenameAcrossFilterBoundary(t *testing.T) {
 
 	steps := []struct {
 		author string
-		events []diffEvent
+		diffs  []fileDiff
 		want   map[string]int // filtered totals after this step
 	}{
-		{"alice", []diffEvent{{file: "vendor/a.txt", oldStart: 0, oldCount: 0, newCount: 10}},
+		{"alice", []fileDiff{{to: "vendor/a.txt", hunks: []hunk{{0, 0, 1, 10}}}},
 			map[string]int{}},
 		// Moving into a tracked path brings alice's lines along.
-		{"bob", []diffEvent{{file: "vendor/a.txt", renameTo: "pkg/a.txt"}},
+		{"bob", []fileDiff{{from: "vendor/a.txt", to: "pkg/a.txt"}},
 			map[string]int{"alice": 10}},
 		// Later hunks apply against the real content.
-		{"carol", []diffEvent{{file: "pkg/a.txt", oldStart: 1, oldCount: 1, newCount: 2}},
+		{"carol", []fileDiff{{from: "pkg/a.txt", to: "pkg/a.txt", hunks: []hunk{{1, 1, 1, 2}}}},
 			map[string]int{"alice": 9, "carol": 2}},
 		// Moving back out removes the lines from the totals...
-		{"dave", []diffEvent{{file: "pkg/a.txt", renameTo: "vendor/b.txt"}},
+		{"dave", []fileDiff{{from: "pkg/a.txt", to: "vendor/b.txt"}},
 			map[string]int{}},
 		// ...and edits while excluded are remembered.
-		{"erin", []diffEvent{{file: "vendor/b.txt", oldStart: 11, oldCount: 0, newCount: 3}},
+		{"erin", []fileDiff{{from: "vendor/b.txt", to: "vendor/b.txt", hunks: []hunk{{11, 0, 12, 3}}}},
 			map[string]int{}},
-		{"frank", []diffEvent{{file: "vendor/b.txt", renameTo: "lib/b.txt"}},
+		{"frank", []fileDiff{{from: "vendor/b.txt", to: "lib/b.txt"}},
 			map[string]int{"alice": 9, "carol": 2, "erin": 3}},
 	}
 	for i, s := range steps {
-		applyEvents(filtered, s.author, s.events)
-		applyEvents(unfiltered, s.author, s.events)
+		filtered.applyDiff(s.author, s.diffs)
+		unfiltered.applyDiff(s.author, s.diffs)
 		if !maps.Equal(filtered.Totals, s.want) {
 			t.Fatalf("step %d (%s): totals = %v, want %v", i, s.author, filtered.Totals, s.want)
 		}

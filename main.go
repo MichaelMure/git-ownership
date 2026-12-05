@@ -1,11 +1,14 @@
 // git-ownership: visualise % of code per author over every commit in a repo.
 //
 // Strategy: replay git history incrementally.
-//   - Fetch all commit hashes, split into N chunks.
-//   - Run N parallel git log -p workers; each pre-parses its chunk into
-//     lightweight diffEvent structs.
-//   - Main goroutine applies chunks in order to the RLE ownership state.
-//   - Record a snapshot of running totals every stride commits.
+//   - Fetch all commits in topological order, split into N chunks.
+//   - Run N parallel git diff-tree workers; each pre-parses its chunk into
+//     lightweight per-file diffs (against every parent, for a merge).
+//   - Main goroutine applies chunks in order to RLE ownership states, one
+//     per branch being replayed; merges keep the owners of the lines they
+//     take from each parent, as git blame does.
+//   - Record a snapshot every stride commits along the main line (first
+//     parents from the tip).
 //
 // Cost: O(total lines changed) across N parallel git processes.
 
@@ -27,13 +30,13 @@ func main() {
 	branchFlag := flag.String("branch", "HEAD", "branch/ref to analyse")
 	outputFlag := flag.String("output", "", "output HTML file (default: <reponame>.html)")
 	maxPtsFlag := flag.Int("max-points", 1000,
-		"max chart data points — commits are strided to fit; 0 = record every commit")
+		"max chart data points — commits on the main line are strided to fit; 0 = record every one")
 	maxGraphFlag := flag.Int("max-graph", 50,
 		"max authors included as individual chart datasets; 0 = all")
 	folderFlag := flag.Int("folder", 10,
 		"number of largest folders to break down (searched at any depth); 0 = whole project only")
 	workersFlag := flag.Int("workers", runtime.NumCPU(),
-		"parallel git log workers (default: number of CPUs)")
+		"parallel git diff-tree workers (default: number of CPUs)")
 	var includeFlag, excludeFlag, excludeRegexFlag stringList
 	flag.Var(&includeFlag, "include",
 		"only track paths matching this gitignore-style `pattern` (repeatable)")
@@ -196,40 +199,42 @@ Examples:
 		trackDirs[d] = true
 	}
 
-	// 2. Fetch commit hashes and determine snapshot stride.
+	// 2. Fetch commits and determine snapshot stride. Snapshots follow the
+	// main line, where side branches show up as they are merged.
 	fmt.Print("Snapshots  : loading commit list… ")
-	hashes, err := getHashes(absRepo, *branchFlag)
+	commits, err := getCommits(absRepo, *branchFlag)
 	if err != nil {
 		log.Fatalf("\n%v", err)
 	}
-	total := len(hashes)
+	total := len(commits)
 	if total == 0 {
 		log.Fatal("no commits found")
 	}
+	mainPos := mainLine(commits)
 	stride := 1
-	if *maxPtsFlag > 0 && total > *maxPtsFlag {
-		stride = total / *maxPtsFlag
+	if *maxPtsFlag > 0 && len(mainPos) > *maxPtsFlag {
+		stride = len(mainPos) / *maxPtsFlag
 	}
 	if stride > 1 {
-		fmt.Printf("\rSnapshots  : every %d commits (%d commits total)\n\n", stride, total)
+		fmt.Printf("\rSnapshots  : every %d commits on the main line (%d of %d commits)\n\n", stride, len(mainPos), total)
 	} else {
-		fmt.Printf("\rSnapshots  : every commit (%d commits)\n\n", total)
+		fmt.Printf("\rSnapshots  : every commit on the main line (%d of %d commits)\n\n", len(mainPos), total)
 	}
 
 	// 4. Replay history with parallel git workers.
-	state := newState(filter)
 	var snaps []Snapshot
 	emailToName := make(map[string]string)
 
 	start := time.Now()
 	i := 0
 
-	if err := streamLog(absRepo, hashes, *workersFlag, state, func(c CommitMeta) error {
+	if err := streamLog(absRepo, commits, *workersFlag, filter, func(c CommitMeta, state *State) error {
 		if c.AuthorName != "" {
 			emailToName[c.AuthorEmail] = c.AuthorName
 		}
 
-		wantSnap := (i == 0) || (i == total-1) || ((i+1)%stride == 0)
+		pos, onMain := mainPos[c.Hash]
+		wantSnap := onMain && (pos == 0 || pos == len(mainPos)-1 || (pos+1)%stride == 0)
 		if wantSnap {
 			snaps = append(snaps, Snapshot{
 				Label:     c.Date.Format("2006-01-02") + " " + c.Hash[:7],
