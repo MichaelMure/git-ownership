@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestGlobPattern(t *testing.T) {
 	tests := []struct {
@@ -104,5 +107,77 @@ func TestPathFilter(t *testing.T) {
 
 	if _, err := newPathFilter(nil, nil, []string{"("}); err == nil {
 		t.Error("expected error for invalid regex")
+	}
+}
+
+func TestDefaultExcludes(t *testing.T) {
+	f, err := newPathFilter(nil, defaultExcludes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		path string
+		want bool
+	}{
+		{"main.go", false},
+		{"go.mod", false},
+		{"go.sum", true},
+		{"web/package.json", false},
+		{"web/package-lock.json", true},
+		{"vendor/github.com/x/y.go", true},
+		{"tools/vendor/x.go", true},
+		{"vendors.go", false},
+		{"api/v1/foo.pb.go", true},
+		{"api/v1/foo.go", false},
+		{"Godeps/_workspace/src/github.com/x/y.go", true},
+		{"Godeps/Godeps.json", true},
+		{"Gopkg.lock", true},
+		{"infra/terraform.tfstate", true},
+		{"infra/terraform.tfstate.backup", true},
+		{"infra/main.tf", false},
+		{"pkg/apis/zz_generated.deepcopy.go", true},
+		{"api/graphql/schema.generated.go", true},
+		{"client/clientset_generated.go", true},
+		{"graph/generated.go", true},
+		{"crd/generated/listers/x.go", true},
+		{"webui/src/__generated__/graphql.ts", true},
+		{"api/server.gen.go", true},
+		{"src/routeTree.gen.ts", true},
+		{"contrib/endpoints_gen.go", true},
+		{"crypto/aes/aes_generic.go", false},
+		{"core/genesis.go", false},
+		{"codegen/config.go", false},
+		{"ssa/_gen/AMD64.rules", false},
+		{"generator.go", false},
+		{"static/chart.min.js", true},
+		{"static/chart.js", false},
+		{".github/actions/sync/dist/index.js", true},
+		{"dist/lib/a/b.js", true},
+		{"src/cmd/dist/build.go", false},
+		{"dist/windows/installer.nsi", false},
+		{"src/__snapshots__/App.test.js.snap", true},
+	}
+	for _, tt := range tests {
+		if got := f.excluded(tt.path); got != tt.want {
+			t.Errorf("excluded(%q) = %v, want %v", tt.path, got, tt.want)
+		}
+	}
+}
+
+func TestShadowedIncludes(t *testing.T) {
+	shadowed := []string{"vendor/", "vendor", "/vendor/github.com/foo/", "**/vendor/**", "go.sum", "*.pb.go", "web/package-lock.json", "generated/", "/dist/*.js"}
+	open := []string{"", "*.go", "/pkg/", "**", "*", "*.js", "*.lock", "vendors/", "dist/", "["}
+	got := shadowedIncludes(append(open, shadowed...))
+	if !slices.Equal(got, shadowed) {
+		t.Errorf("shadowedIncludes = %q, want %q", got, shadowed)
+	}
+
+	// A shadowed include does match nothing once the defaults apply.
+	f, err := newPathFilter([]string{"vendor/"}, defaultExcludes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.excluded("vendor/a/b.go") {
+		t.Error("--include vendor/ brought vendor/ back over the defaults")
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -44,6 +45,8 @@ func main() {
 		"exclude paths matching this gitignore-style `pattern` (repeatable, e.g. vendor/ or '*.pb.go')")
 	flag.Var(&excludeRegexFlag, "exclude-regex",
 		"exclude file paths matching this `regex` (repeatable, e.g. ^vendor/)")
+	noDefaultsFlag := flag.Bool("no-default-excludes", false,
+		"track the files excluded by default too (listed below)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: git-ownership [flags] <repo-path>\n\nFlags:\n")
 		flag.PrintDefaults()
@@ -52,6 +55,11 @@ Patterns (--include, --exclude) follow .gitignore syntax: without a "/" they
 match a name at any depth, a leading "/" anchors to the repo root, a trailing
 "/" matches directories only, and "**" matches any number of directories.
 
+Unless --no-default-excludes is given, lock files, dependencies checked into
+the repo, and generated, minified or bundled code are excluded too: their lines
+would only credit whoever last ran the tool that wrote them. They apply
+before --include, which can't bring them back. The default patterns:
+%s
 Examples:
   git-ownership .
   git-ownership --branch main /path/to/repo
@@ -59,7 +67,8 @@ Examples:
   git-ownership --exclude vendor/ --exclude '*.pb.go' /path/to/repo
   git-ownership --include /pkg/ --exclude testdata/ /path/to/repo
   git-ownership --exclude-regex '^vendor/' /path/to/repo
-`)
+  git-ownership --no-default-excludes --include vendor/ /path/to/repo
+`, wrapList(defaultExcludes, "  ", 78))
 	}
 	flag.Parse()
 	repo := "."
@@ -67,7 +76,14 @@ Examples:
 		repo = flag.Arg(0)
 	}
 
-	filter, err := newPathFilter(includeFlag, excludeFlag, excludeRegexFlag)
+	excludes := []string(excludeFlag)
+	if !*noDefaultsFlag {
+		excludes = slices.Concat(excludes, defaultExcludes)
+		for _, p := range shadowedIncludes(includeFlag) {
+			fmt.Fprintf(os.Stderr, "warning: --include %s only matches files excluded by default; add --no-default-excludes to track them\n", p)
+		}
+	}
+	filter, err := newPathFilter(includeFlag, excludes, excludeRegexFlag)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -88,6 +104,9 @@ Examples:
 	fmt.Printf("Repository : %s\n", absRepo)
 	fmt.Printf("Branch     : %s\n", *branchFlag)
 	fmt.Printf("Workers    : %d\n", *workersFlag)
+	if !*noDefaultsFlag {
+		fmt.Println("Excluding  : lock files, vendored and generated code (--no-default-excludes to keep them)")
+	}
 
 	// 1. Pre-scan repo tree to select folders to break down (file count as proxy).
 	var folderSel folderSelection
@@ -274,3 +293,24 @@ type stringList []string
 
 func (s *stringList) String() string     { return strings.Join(*s, ", ") }
 func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
+
+// wrapList joins items with ", " into lines of at most width columns, each
+// starting with indent.
+func wrapList(items []string, indent string, width int) string {
+	var b strings.Builder
+	line := indent
+	for i, it := range items {
+		if i < len(items)-1 {
+			it += ","
+		}
+		if line != indent && len(line)+1+len(it) > width {
+			b.WriteString(line + "\n")
+			line = indent
+		}
+		if line != indent {
+			line += " "
+		}
+		line += it
+	}
+	return b.String() + line + "\n"
+}

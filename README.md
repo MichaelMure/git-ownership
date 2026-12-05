@@ -66,23 +66,26 @@ git-ownership /path/to/repo
 
 This writes `<reponame>.html` in the current directory. Open it in a browser.
 
-To exclude vendor or generated files from ownership tracking, or to restrict
-it to part of the repo (all three flags can be repeated):
+Lock files, vendored dependencies and generated code (`go.sum`, `vendor/`,
+`*.pb.go`, `*.min.js`…) are left out by default: `--help` lists the patterns,
+and `--no-default-excludes` turns them off. They apply before `--include`,
+which can't bring them back. To exclude more, or to restrict tracking to part
+of the repo (all three flags can be repeated):
 
 ```
-git-ownership --exclude vendor/ --exclude '*.pb.go' /path/to/repo
+git-ownership --exclude third_party/ --exclude '*_test.go' /path/to/repo
 git-ownership --include /pkg/ --exclude testdata/ /path/to/repo
-git-ownership --exclude-regex '^vendor/' /path/to/repo
+git-ownership --exclude-regex '_mock\.go$' /path/to/repo
 ```
 
 `--include` and `--exclude` patterns follow `.gitignore` syntax:
 
 | Pattern          | Matches                                                  |
 |------------------|----------------------------------------------------------|
-| `vendor`         | any file or directory named `vendor`, at any depth       |
-| `vendor/`        | any directory named `vendor`, at any depth               |
-| `/vendor/`       | only the `vendor` directory at the repo root             |
-| `*.pb.go`        | any file ending in `.pb.go`, at any depth                |
+| `third_party`    | any file or directory named `third_party`, at any depth  |
+| `third_party/`   | any directory named `third_party`, at any depth          |
+| `/third_party/`  | only the `third_party` directory at the repo root        |
+| `*_test.go`      | any file ending in `_test.go`, at any depth              |
 | `docs/*.md`      | `.md` files directly in the root `docs` directory        |
 | `**/testdata/**` | everything under any `testdata` directory                |
 
@@ -91,17 +94,18 @@ and no `--exclude` or `--exclude-regex`. Negation (`!pattern`) is not supported.
 
 ### Flags
 
-| Flag               | Default           | Description                                                                  |
-|--------------------|-------------------|------------------------------------------------------------------------------|
-| `--branch`         | `HEAD`            | Branch/ref to analyse                                                        |
-| `--output`         | `<reponame>.html` | Output file path                                                             |
-| `--max-points`     | `1000`            | Max chart data points, along the main line (0 = all; see below)              |
-| `--max-graph`      | `50`              | Max authors included as individual chart datasets (0 = all)                  |
-| `--folder`         | `10`              | Number of sub-folders to break down (0 = whole repo only); see below         |
-| `--workers`        | num CPUs          | Parallel `git diff-tree` workers                                             |
-| `--include`        | _(all)_           | Only track paths matching this pattern (repeatable)                          |
-| `--exclude`        | _(none)_          | Exclude paths matching this pattern (repeatable, e.g. `vendor/`)             |
-| `--exclude-regex`  | _(none)_          | Exclude file paths matching this regex (repeatable, e.g. `^vendor/`)         |
+| Flag                    | Default           | Description                                                            |
+|-------------------------|-------------------|------------------------------------------------------------------------|
+| `--branch`              | `HEAD`            | Branch/ref to analyse                                                  |
+| `--output`              | `<reponame>.html` | Output file path                                                       |
+| `--max-points`          | `1000`            | Max chart data points, along the main line (0 = all; see below)        |
+| `--max-graph`           | `50`              | Max authors included as individual chart datasets (0 = all)            |
+| `--folder`              | `10`              | Number of sub-folders to break down (0 = whole repo only); see below   |
+| `--workers`             | num CPUs          | Parallel `git diff-tree` workers                                       |
+| `--include`             | _(all)_           | Only track paths matching this pattern (repeatable)                    |
+| `--exclude`             | _(none)_          | Exclude paths matching this pattern (repeatable, e.g. `third_party/`)  |
+| `--exclude-regex`       | _(none)_          | Exclude file paths matching this regex (repeatable, e.g. `_mock\.go$`) |
+| `--no-default-excludes` | _(off)_           | Track lock files, vendored and generated code too                      |
 
 ## Output
 

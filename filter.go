@@ -6,7 +6,64 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 )
+
+// defaultExcludes are added to --exclude unless --no-default-excludes is
+// given. They are files written by tools rather than by people, whose lines
+// would only credit whoever last ran the tool: dependencies checked into the
+// repo, lock files, and generated or minified code. Only names that mean such
+// a file nearly everywhere belong here.
+var defaultExcludes = []string{
+	// Dependencies checked into the repo.
+	"vendor/", "node_modules/", "bower_components/", "Pods/", "Carthage/",
+	"Godeps/", ".yarn/", ".pnp.cjs", ".pnp.loader.mjs",
+
+	// Lock and state files.
+	"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+	"bun.lock", "deno.lock", "Cargo.lock", "go.sum", "go.work.sum",
+	"Gopkg.lock", "glide.lock", "Gemfile.lock", "composer.lock",
+	"poetry.lock", "Pipfile.lock", "uv.lock", "pdm.lock", "mix.lock",
+	"pubspec.lock", "Podfile.lock", "Package.resolved", "packages.lock.json",
+	"gradle.lockfile", "flake.lock", ".terraform.lock.hcl", "Chart.lock",
+	"*.tfstate", "*.tfstate.backup",
+
+	// Generated code. "gen" only as "*.gen.*" and "*_gen.*": a wider pattern
+	// would catch hand-written *_generic.go, genesis.go or codegen/.
+	"*generated*", "*.gen.*", "*_gen.*",
+	"*.pb.go", "*.pb.gw.go", "*.pb.cc", "*.pb.h", "*_pb2.py", "*_pb2_grpc.py",
+	"*_pb2.pyi", "*.g.dart", "*.freezed.dart", "*.Designer.cs", "__snapshots__/",
+
+	// Minified and bundled code, source maps. Only the JavaScript of dist/:
+	// it also holds hand-written packaging, or Go's cmd/dist.
+	"*.min.js", "*.min.css", "*.js.map", "*.css.map", "**/dist/**/*.js",
+}
+
+// shadowedIncludes returns the include patterns that name something the
+// default excludes leave out, such as vendor/ or go.sum. An include can't
+// bring back what an exclude leaves out, so those match nothing as long as
+// the defaults apply.
+func shadowedIncludes(includes []string) []string {
+	var defaults []globPattern
+	for _, p := range defaultExcludes {
+		g, _ := parseGlob(p) // valid, as tested
+		defaults = append(defaults, g)
+	}
+	var shadowed []string
+	for _, p := range includes {
+		inc, err := parseGlob(p)
+		if p == "" || err != nil {
+			continue
+		}
+		for _, d := range defaults {
+			if d.names(inc) {
+				shadowed = append(shadowed, p)
+				break
+			}
+		}
+	}
+	return shadowed
+}
 
 // pathFilter decides which file paths are tracked. A path is excluded when
 // include patterns are given and it matches none of them, or when it matches
@@ -15,6 +72,11 @@ type pathFilter struct {
 	includes  []globPattern
 	excludes  []globPattern
 	excludeRe []*regexp.Regexp
+
+	// cache holds the outcome for each path seen (string → bool): excluded
+	// is called for every hunk of history, and matching a few dozen patterns
+	// costs microseconds.
+	cache sync.Map
 }
 
 // newPathFilter parses the raw flag values. Empty values are ignored, so an
@@ -57,14 +119,24 @@ func newPathFilter(includes, excludes, excludeRegexes []string) (*pathFilter, er
 // excluded reports whether file (a repo-relative, slash-separated path)
 // should be ignored.
 func (f *pathFilter) excluded(file string) bool {
-	if len(f.includes) > 0 || len(f.excludes) > 0 {
-		parts := strings.Split(file, "/")
-		if len(f.includes) > 0 && !matchAnyGlob(f.includes, parts) {
-			return true
-		}
-		if matchAnyGlob(f.excludes, parts) {
-			return true
-		}
+	if len(f.includes) == 0 && len(f.excludes) == 0 && len(f.excludeRe) == 0 {
+		return false
+	}
+	if v, ok := f.cache.Load(file); ok {
+		return v.(bool)
+	}
+	ex := f.match(file)
+	f.cache.Store(file, ex)
+	return ex
+}
+
+func (f *pathFilter) match(file string) bool {
+	parts := strings.Split(file, "/")
+	if len(f.includes) > 0 && !matchAnyGlob(f.includes, parts) {
+		return true
+	}
+	if matchAnyGlob(f.excludes, parts) {
+		return true
 	}
 	for _, re := range f.excludeRe {
 		if re.MatchString(file) {
@@ -134,6 +206,14 @@ func (g globPattern) match(parts []string) bool {
 		}
 	}
 	return matchPrefix(g.segs, parts)
+}
+
+// names reports whether pattern p names something g matches: the path p
+// spells out, as a file or a directory, or one of its parents. Wildcards in
+// p are taken literally, so "*.pb.go" names what "*.pb.go" matches, but
+// "*.go" doesn't.
+func (g globPattern) names(p globPattern) bool {
+	return matchPrefix(g.segs, p.segs)
 }
 
 // matchPrefix reports whether pattern segments pat match a leading portion
