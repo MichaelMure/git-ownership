@@ -14,8 +14,14 @@ import (
 )
 
 func gitCmd(dir string, args ...string) ([]byte, error) {
+	return gitCmdInput(dir, "", args...)
+}
+
+// gitCmdInput runs git with stdin as its input.
+func gitCmdInput(dir, stdin string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(stdin)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf

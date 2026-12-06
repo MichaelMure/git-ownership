@@ -29,25 +29,13 @@ type folderData struct {
 // buildAllFolderData builds chart data for "/" (whole repo) followed by one
 // entry per selected directory, in the order provided by selectedDirs, then
 // one chartless entry per combined directory.
-func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBands int, selectedDirs, combinedDirs []string) []folderData {
+func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBands int, selectedDirs, combinedDirs []string, cla *claResult) []folderData {
 	// Compute a stable global author ranking from the root-level snapshots so
 	// that every folder uses the same dataset order and palette colours.
-	displayName := func(email string) string {
-		if n := emailToName[email]; n != "" {
-			return n
-		}
-		if at := strings.LastIndex(email, "@"); at >= 0 {
-			return email[:at]
-		}
-		return email
-	}
-	normalise := func(name string) string {
-		return strings.ToLower(strings.TrimSpace(name))
-	}
 	nameTotals := make(map[string]int)
 	for _, s := range snaps {
 		for email, n := range s.Totals {
-			nameTotals[normalise(displayName(email))] += n
+			nameTotals[nameKey(displayName(emailToName, email))] += n
 		}
 	}
 	type nameTotal struct{ name string; total int }
@@ -67,6 +55,7 @@ func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBand
 	}
 
 	rootChart := buildChart(snaps, emailToName, maxBands, globalRank)
+	rootChart.CLA = cla.series(snaps)
 	folders := []folderData{{Path: "/", Chart: &rootChart}}
 	for _, dir := range selectedDirs {
 		dirSnaps := make([]Snapshot, len(snaps))
@@ -79,6 +68,7 @@ func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBand
 			dirSnaps[i] = Snapshot{Label: s.Label, Totals: totals, Total: total}
 		}
 		chart := buildChart(dirSnaps, emailToName, maxBands, globalRank)
+		chart.CLA = cla.series(dirSnaps)
 		folders = append(folders, folderData{Path: dir, Chart: &chart})
 	}
 	for _, dir := range combinedDirs {
@@ -87,6 +77,23 @@ func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBand
 	return folders
 }
 
+// displayName is the name an author email shows under: the last name it
+// committed with, else its local part.
+func displayName(emailToName map[string]string, email string) string {
+	if n := emailToName[email]; n != "" {
+		return n
+	}
+	if at := strings.LastIndex(email, "@"); at >= 0 {
+		return email[:at]
+	}
+	return email
+}
+
+// nameKey is what authors are merged on: the emails whose names share it
+// are one person.
+func nameKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
 
 // chartDataset carries both the % and absolute line-count series for one author,
 // plus display metadata. The JS switches between pctData and absData on toggle.
@@ -111,7 +118,7 @@ type member struct {
 	PeakLines  int     `json:"peakLines"`
 	PeakShare  float64 `json:"peakShare"` // max ownership % across all snapshots
 	FirstDate  string  `json:"firstDate"`
-	LastDate   string `json:"lastDate"`
+	LastDate   string  `json:"lastDate"`
 }
 
 type chartData struct {
@@ -119,6 +126,8 @@ type chartData struct {
 	Datasets []chartDataset `json:"datasets"`
 	TotalAbs []float64      `json:"totalAbs"` // total lines across ALL authors per snapshot (incl. excluded)
 	Members  []member       `json:"members,omitempty"` // excluded authors: searchable but no time-series
+	// Lines per CLA status at each snapshot, with CLA records.
+	CLA map[string][]float64 `json:"cla,omitempty"`
 }
 
 var palette = []string{
@@ -143,17 +152,6 @@ func hexPastel(hex string) string {
 }
 
 func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, globalRank map[string]int) chartData {
-	// displayName resolves an email to a human name.
-	displayName := func(email string) string {
-		if n := emailToName[email]; n != "" {
-			return n
-		}
-		if at := strings.LastIndex(email, "@"); at >= 0 {
-			return email[:at]
-		}
-		return email
-	}
-
 	// sumSnap returns the total lines across a slice of emails at one snapshot.
 	sumSnap := func(s Snapshot, emails []string) int {
 		n := 0
@@ -171,10 +169,6 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 		}
 	}
 
-	normalise := func(name string) string {
-		return strings.ToLower(strings.TrimSpace(name))
-	}
-
 	// Merge emails that share the same normalised display name into one entry.
 	type group struct {
 		name   string
@@ -186,8 +180,8 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 	// is the same on every run.
 	for _, email := range slices.Sorted(maps.Keys(emailTotals)) {
 		t := emailTotals[email]
-		name := displayName(email)
-		key := normalise(name)
+		name := displayName(emailToName, email)
+		key := nameKey(name)
 		g, ok := nameToGroup[key]
 		if !ok {
 			g = &group{name: name}
@@ -204,8 +198,8 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 	// Sort by global rank so dataset order (= stack order) is identical across
 	// all folders. Authors absent from globalRank fall back to local total.
 	sort.Slice(groups, func(i, j int) bool {
-		ri, oki := globalRank[normalise(groups[i].name)]
-		rj, okj := globalRank[normalise(groups[j].name)]
+		ri, oki := globalRank[nameKey(groups[i].name)]
+		rj, okj := globalRank[nameKey(groups[j].name)]
 		if oki && okj { return ri < rj }
 		if oki { return true }
 		if okj { return false }
@@ -227,7 +221,7 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 	ds := make([]chartDataset, 0, len(groups))
 	nextUnranked := len(globalRank)
 	for _, g := range groups {
-		rank, ok := globalRank[normalise(g.name)]
+		rank, ok := globalRank[nameKey(g.name)]
 		if !ok {
 			rank = nextUnranked
 			nextUnranked++

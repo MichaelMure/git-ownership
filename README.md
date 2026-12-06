@@ -121,6 +121,8 @@ internet access required.
   above it, so big folders get broken down before small ones are shown. A folder whose lines all
   sit in broken-down subfolders is offered too, as their sum, at no cost in file size
 - **Search** by name or email to jump to any author
+- **CLA** (when the repository has a `.clabot`, see below) groups the lines by whether their
+  author signed: click a band for its authors. The table shows each author's status
 
 ### How lines are attributed
 
@@ -130,3 +132,28 @@ owner of each line it takes from a branch, and its own author gets only the
 lines found in none of them, such as conflict resolutions. The chart follows
 the main line, the first parents from the tip of `--branch`, where work done on
 a side branch shows up once it is merged.
+
+### Contributor license agreements
+
+When the repository has a [cla-bot](https://github.com/finos/cla-bot) `.clabot`
+file listing its contributors, each author gets a CLA status, to tell how much
+of the code is covered, for a relicensing say, and who wrote the rest. A
+`.clabot` that points at a URL instead is only mentioned. Other CLA services
+(cla-assistant.io, EasyCLA, Google's or Microsoft's bots) keep their records
+out of the repository, and commits carry no CLA information.
+
+`.clabot` lists GitHub accounts, while commits only carry an email. Each
+author is matched to an account from what the repository shows:
+
+1. an email or `@domain` listed in `.clabot`;
+2. a GitHub noreply email, which holds the account;
+3. the history: the only author of a pull request merged from
+   `<account>/<branch>`, or the author of a commit adding a single account to
+   `.clabot`. Matches that disagree are dropped;
+4. failing those, an author name that reads as a listed account
+   ("Michael Muré" for `MichaelMure`).
+
+An author is then **signed**, **owner** (the account owning the repository, as
+its remotes tell), **not signed**, or **unknown** when no match was found:
+unknown is never counted as not signed. Each status says how it was reached,
+in the table's tooltip and the author panel, so it can be checked.

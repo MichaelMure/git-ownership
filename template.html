@@ -214,6 +214,7 @@
     .stat.full { grid-column: 1 / -1; }
     .stat-value { font-size: .95rem; font-weight: 700; color: #f1f5f9; }
     .stat-label { font-size: .68rem; color: #64748b; text-transform: uppercase; letter-spacing: .04em; }
+    .stat-note  { font-size: .7rem; color: #94a3b8; margin-top: .2rem; }
     .sparkline-wrap { flex: 1; min-height: 0; }
     .panel-hint { font-size: .72rem; color: #64748b; text-align: center; flex-shrink: 0; }
     /* others breakdown */
@@ -254,6 +255,18 @@
     .search-result:hover { background: #334155; }
     .search-result-name { color: #e2e8f0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .search-result-meta { color: #94a3b8; font-size: .72rem; flex-shrink: 0; }
+
+    /* CLA status */
+    /* CLA status: the badge takes its colour from the status */
+    .cla-badge {
+      flex-shrink: 0; margin-left: auto; font-size: .66rem; line-height: 1.3;
+      padding: 0 .35rem; border-radius: .3rem; white-space: nowrap;
+      border: 1px solid color-mix(in srgb, currentColor 40%, transparent);
+      background: color-mix(in srgb, currentColor 10%, transparent);
+    }
+    .cla-share { white-space: nowrap; }
+    .cla-share .roster-chip { display: inline-block; margin-right: .25rem; }
+    .meta .cla-note { color: #fbbf24; }
   </style>
 </head>
 <body>
@@ -266,6 +279,7 @@
       <div>commits: <span>{{.TotalCommits}}</span></div>
       <div>snapshots: <span>{{.Samples}}</span></div>
       <div>authors: <span id="author-count">{{.Authors}}</span></div>
+      <div id="cla-meta" style="display:none">CLA: <span id="cla-meta-text"></span></div>
       <div>generated: <span>{{.Generated}}</span></div>
     </div>
   </header>
@@ -281,6 +295,10 @@
           <div class="toggle-group">
             <button class="toggle-btn active" id="btn-x-commits" onclick="setXMode('commits')">Commits</button>
             <button class="toggle-btn"        id="btn-x-time"    onclick="setXMode('time')">Time</button>
+          </div>
+          <div class="toggle-group" id="color-toggle" style="display:none">
+            <button class="toggle-btn" id="btn-cla" onclick="setColorBy(colorBy === 'cla' ? 'authors' : 'cla')"
+                    title="Group the lines by the CLA status of their author">CLA</button>
           </div>
         </div>
         <div class="toolbar-center">
@@ -356,6 +374,40 @@
   <script>
     const FOLDERS = {{.FoldersJSON}};
     const REPO    = "{{.Repo}}";
+    // The cla-bot records of the repository: null without a .clabot, and
+    // without people when it doesn't list the contributors itself.
+    const CLA     = {{.CLAJSON}};
+
+    // ── CLA status ────────────────────────────────────────────────────────────
+    // Statuses in band order, bottom first. A band is filled with the pastel
+    // hexPastel in Go gives an author's colour.
+    const HAS_CLA = !!CLA && !CLA.note;
+    const CLA_STATUS = {
+      signed:   { label: 'signed',     color: '#3ed6a0', fill: 'rgba(96,221,177,0.90)',
+                  hint: 'authors listed in .clabot' },
+      owner:    { label: 'owner',      color: '#60a5fa', fill: 'rgba(124,181,250,0.90)',
+                  hint: 'the account owning the repository, with no one to sign for' },
+      unknown:  { label: 'unknown',    color: '#fbbf24', fill: 'rgba(251,202,75,0.90)',
+                  hint: 'authors not matched to a GitHub account: they may have signed' },
+      unsigned: { label: 'not signed', color: '#fb7185', fill: 'rgba(251,138,154,0.90)',
+                  hint: 'authors matched to a GitHub account missing from .clabot' },
+    };
+
+    // The CLA status of the author showing under name: { s, login, via }.
+    function claOf(name) { return (HAS_CLA && CLA.people && CLA.people[name]) || { s: 'unknown' }; }
+
+    // How the status was reached, for a tooltip: the account, and how the
+    // author was matched to it.
+    function claTitle(c) {
+      return [c.login ? '@' + c.login : '', c.via || CLA_STATUS[c.s].hint].filter(Boolean).join(' · ');
+    }
+
+    function claBadge(name) {
+      if (!HAS_CLA) return '';
+      const c = claOf(name), st = CLA_STATUS[c.s];
+      return '<span class="cla-badge" style="color:' + st.color + '" title="' + esc(claTitle(c)) + '">' +
+             st.label + '</span>';
+    }
 
     // ── combined folders ──────────────────────────────────────────────────────
     // A folder whose lines all sit in charted subfolders ships without a chart
@@ -377,6 +429,8 @@
 
       function combine(parts) {
         const totalAbs = new Array(len).fill(0);
+        const cla      = root.cla ? {} : undefined;
+        for (const st in root.cla) cla[st] = new Array(len).fill(0);
         const authors  = new Map(); // normalised name → running sum
         const author = (name, email) => {
           let a = authors.get(key(name));
@@ -388,6 +442,8 @@
         };
         for (const c of parts) {
           for (let i = 0; i < len; i++) totalAbs[i] += c.totalAbs[i] || 0;
+          for (const st in cla)
+            for (let i = 0; i < len; i++) cla[st][i] += c.cla[st][i] || 0;
           for (const ds of c.datasets) {
             const a = author(ds.label, ds.email);
             a.style = a.style || ds;
@@ -430,7 +486,7 @@
             firstDate:  first, lastDate: last,
           });
         });
-        return { labels: root.labels, datasets, totalAbs, members };
+        return { labels: root.labels, datasets, totalAbs, members, cla };
       }
 
       for (const f of FOLDERS) {
@@ -446,6 +502,7 @@
     let DATA = FOLDERS[0].chart;
     let mode  = 'abs';
     let xMode = 'commits'; // 'commits' (even spacing) | 'time' (linear calendar)
+    let colorBy = 'authors'; // 'authors' (a band each) | 'cla' (a band per CLA status)
     let sparkChart = null;
     let hoveredDatasetIdx = -1;
     let currentFolderIdx = 0;
@@ -461,6 +518,7 @@
     // band aggregating the rest. JS owns the Others grouping; Go only stores
     // individual author datasets (up to --max-graph).
     function displayDatasets() {
+      if (colorBy === 'cla') return claDatasets();
       const all = DATA.datasets;
       const n   = Math.min(currentBands, all.length);
       const major = all.slice(0, n);
@@ -512,6 +570,29 @@
         isOthers:        true,
         minorStart:      n,
       }];
+    }
+
+    // Whether a graphed author is folded into the Others band.
+    function inOthers(rawIdx) { return colorBy === 'authors' && rawIdx >= currentBands; }
+
+    // One band per CLA status, summing the lines of the authors holding it.
+    function claDatasets() {
+      const total = DATA.totalAbs;
+      return Object.entries(CLA_STATUS).map(([st, { label, color, fill }]) => {
+        const abs = DATA.cla[st];
+        return {
+          label,
+          email:           '',
+          absData:         abs,
+          pctData:         abs.map((v, i) => total[i] > 0 ? v / total[i] * 100 : 0),
+          fill:            true,
+          backgroundColor: fill,
+          borderColor:     color,
+          borderWidth:     1,
+          tension:         0.3,
+          claStatus:       st,
+        };
+      });
     }
 
     // Unix-ms timestamp for each snapshot, parsed from the "YYYY-MM-DD hash" label.
@@ -584,7 +665,7 @@
         .slice(0, 12);
       if (!hits.length) { dd.classList.add('hidden'); return; }
       dd.innerHTML = hits.map((r, i) => {
-        const tag = (!r.member && r.rawIdx >= currentBands) ? ' · Others' : '';
+        const tag = (!r.member && inOthers(r.rawIdx)) ? ' · Others' : '';
         const dim = r.member ? ' style="opacity:0.5"' : '';
         return '<div class="search-result" data-hit="' + i + '"' + dim + '>' +
           '<span class="search-result-name">' + r.name + '</span>' +
@@ -884,7 +965,7 @@
                '" data-i="' + displayIdx + '">' +
         '<span class="roster-rank">' + rank + '</span>' +
         '<span class="roster-name" title="' + esc(r.email) + '">' + chip +
-          '<span>' + esc(r.name) + '</span></span>' +
+          '<span>' + esc(r.name) + '</span>' + claBadge(r.name) + '</span>' +
         '<span class="roster-n">' + r.lines.toLocaleString() + '</span>' +
         '<span class="roster-n">' + r.pct.toFixed(1) + '%</span>' +
         '<span class="roster-n' + (showCum ? '' : ' roster-dim') + '">' +
@@ -979,9 +1060,17 @@
         : model.rows.length.toLocaleString() + ' graphed' +
           (model.tailLines > 0 ? ' + others' : '');
       const c90 = coverage(model, 90);
+      // Exact at any snapshot: Go sums the CLA bands over every author.
+      const claShare = HAS_CLA && model.total
+        ? ' · CLA ' + Object.entries(CLA_STATUS).filter(([st]) => DATA.cla[st][pinIdx] > 0).map(([st, { label, color, hint }]) =>
+            '<span class="cla-share" title="' + esc(hint) + '">' +
+            '<i class="roster-chip" style="background:' + color + '"></i>' +
+            fmtPct(DATA.cla[st][pinIdx] / model.total * 100) + ' ' + label + '</span>').join(' · ')
+        : '';
       document.getElementById('roster-summary').innerHTML =
         '<strong>' + model.total.toLocaleString() + '</strong> lines · ' + authors +
-        (c90 ? ' · top <strong>' + c90 + '</strong> hold' + (c90 === 1 ? 's' : '') + ' 90%' : '');
+        (c90 ? ' · top <strong>' + c90 + '</strong> hold' + (c90 === 1 ? 's' : '') + ' 90%' : '') +
+        claShare;
     }
 
     // One delegated listener for sorting, row selection and the tail toggle.
@@ -1015,7 +1104,8 @@
 
     // ── roster export ─────────────────────────────────────────────────────────
     const EXPORT_COLS = ['rank', 'author', 'email', 'lines', 'share_pct',
-                         'cumulative_pct', 'first_commit', 'last_commit'];
+                         'cumulative_pct', 'first_commit', 'last_commit']
+      .concat(HAS_CLA ? ['cla', 'cla_login'] : []);
 
     // Exports always cover everything knowable at this snapshot, whatever the
     // view has collapsed — a partial spreadsheet is worse than none. Builds its
@@ -1027,13 +1117,16 @@
       let cum = 0;
       const recs = all.map((r, i) => {
         cum += r.pct;
+        const c = claOf(r.name);
         return [String(i + 1), r.name, r.email, String(r.lines),
-                r.pct.toFixed(2), cum.toFixed(2), r.first || '', r.last || ''];
+                r.pct.toFixed(2), cum.toFixed(2), r.first || '', r.last || '']
+          .concat(HAS_CLA ? [c.s, c.login || ''] : []);
       });
       if (!m.atHead && m.tailLines > 0) {
         const pct = m.total ? m.tailLines / m.total * 100 : 0;
-        recs.push([String(recs.length + 1), 'others (not graphed)', '',
-                   String(m.tailLines), pct.toFixed(2), '100.00', '', '']);
+        const rec = [String(recs.length + 1), 'others (not graphed)', '',
+                     String(m.tailLines), pct.toFixed(2), '100.00'];
+        recs.push(rec.concat(new Array(EXPORT_COLS.length - rec.length).fill('')));
       }
       return recs;
     }
@@ -1165,6 +1258,25 @@
       slider.max = max; slider.value = currentBands;
       document.getElementById('bands-input').value = currentBands;
       document.getElementById('author-count').textContent = headAuthorCount().toLocaleString();
+    })();
+
+    // CLA: header entry, and the chart toggle when the records could be read.
+    (() => {
+      if (!CLA) return;
+      const meta = document.getElementById('cla-meta');
+      const text = document.getElementById('cla-meta-text');
+      meta.style.display = '';
+      if (CLA.note) {
+        text.textContent = 'cla-bot — ' + CLA.note;
+        text.className   = 'cla-note';
+        meta.title = 'This repository uses cla-bot, but .clabot doesn\'t list its contributors';
+        return;
+      }
+      text.textContent = 'cla-bot · ' + CLA.signers.toLocaleString() +
+                         ' signer' + (CLA.signers === 1 ? '' : 's');
+      meta.title = 'Contributors read from .clabot. Authors are matched to GitHub ' +
+        'accounts from the history; one that can\'t be matched is unknown, never unsigned.';
+      if (HAS_CLA) document.getElementById('color-toggle').style.display = '';
     })();
 
     // ── pin interactions: click/drag on the canvas, arrows on the keyboard ────
@@ -1417,6 +1529,14 @@
       }
     }
 
+    function setColorBy(m) {
+      colorBy = m;
+      document.getElementById('btn-cla').classList.toggle('active', m === 'cla');
+      // Bands pick how many authors to chart: nothing to pick among statuses.
+      document.querySelector('.bands-control').style.visibility = m === 'cla' ? 'hidden' : '';
+      applyXMode();
+    }
+
     function setXMode(m) {
       xMode = m;
       document.getElementById('btn-x-commits').classList.toggle('active', m === 'commits');
@@ -1560,7 +1680,8 @@
         stat(m.peakLines == null ? '—' : fmtLines(m.peakLines), 'peak lines') +
         stat(m.peakShare == null ? '—' : fmtPct(m.peakShare),   'peak share') +
         stat(m.firstDate || '—',     'first commit', true) +
-        stat(m.lastDate  || '—',     'last commit',  true);
+        stat(m.lastDate  || '—',     'last commit',  true) +
+        claStat(m.name);
       document.getElementById('panel-sparkline-wrap').style.display = 'none';
       document.getElementById('panel-members-wrap').style.display   = 'none';
       document.getElementById('panel-hint').textContent = 'not graphed — increase --max-graph to show';
@@ -1573,64 +1694,73 @@
     }
 
     // showPanel: display index into displayDatasets() — used by chart click / legend.
-    function showPanel(displayIdx, highlightMember) {
-      const dd = displayDatasets();
-      const ds = dd[displayIdx];
-
-      if (ds.isOthers) {
-        // Others band — show aggregated stats + scrollable member list.
-        const abs  = ds.absData;
-        const last = abs.length - 1;
-        const finalLines = abs[last];
-        const totalNow   = dd.reduce((s, d) => s + (d.absData[last] || 0), 0);
-        const finalPct   = totalNow > 0 ? finalLines / totalNow * 100 : 0;
-
-        document.getElementById('panel-color-bar').style.background = '#94a3b8';
-        document.getElementById('panel-name').textContent  = ds.label;
-        document.getElementById('panel-email').textContent = '';
-        document.getElementById('panel-stats').innerHTML =
-          stat(fmtLines(finalLines), 'current lines') +
-          stat(fmtPct(finalPct),     'current share');
-
-        document.getElementById('panel-sparkline-wrap').style.display = 'none';
-        const membersWrap = document.getElementById('panel-members-wrap');
-        membersWrap.style.display = 'flex';
-        document.getElementById('panel-hint').textContent = 'sorted by current line count — click for details';
-        if (sparkChart) { sparkChart.destroy(); sparkChart = null; }
-
-        const minor = DATA.datasets.slice(ds.minorStart)
-          .map((m, i) => ({ name: m.label, email: m.email, rawIdx: ds.minorStart + i, lines: m.absData[last], excluded: false }))
-          .concat((DATA.members || []).map(m => ({ name: m.name, email: m.email, rawIdx: -1, lines: m.finalLines, excluded: true, member: m })))
-          .sort((a, b) => b.lines - a.lines);
-        membersWrap.innerHTML = minor.map(({ name, email, rawIdx, lines, excluded }, rowIdx) => {
-          const hi  = !excluded && highlightMember === name ? ' highlighted' : '';
-          const dim = excluded ? ' style="opacity:0.5"' : '';
-          const dataAttr = excluded ? ' data-member-row="' + rowIdx + '"' : ' data-raw-idx="' + rawIdx + '"';
-          return '<div class="member-row' + hi + '"' + dim + dataAttr + '>' +
-            '<span class="member-name" title="' + email + '">' + name + '</span>' +
-            '<span class="member-lines">' + fmtLines(lines) + '</span>' +
-            '</div>';
-        }).join('');
-        membersWrap.querySelectorAll('.member-row[data-raw-idx]').forEach(el => {
-          el.addEventListener('click', () => showRawPanel(+el.dataset.rawIdx));
-        });
-        membersWrap.querySelectorAll('.member-row[data-member-row]').forEach(el => {
-          const row = minor[+el.dataset.memberRow];
-          el.addEventListener('click', () => showMemberPanel(row.member));
-        });
-        if (highlightMember) {
-          const row = membersWrap.querySelector('.highlighted');
-          if (row) row.scrollIntoView({ block: 'nearest' });
-        }
-
-        const panel = document.getElementById('author-panel');
-        panel.dataset.authorIdx = '';
-        panel.classList.remove('hidden');
-        selectAuthor(null); // Others is an aggregate — no single row to mark
-      } else {
+    function showPanel(displayIdx) {
+      const ds = displayDatasets()[displayIdx];
+      if (!ds.isOthers && !ds.claStatus) {
         // Individual author band — displayIdx === rawIdx for the major slice.
         showRawPanel(displayIdx);
+        return;
       }
+      // An aggregate band: its stats and the authors it holds.
+      const last  = ds.absData.length - 1;
+      const total = DATA.totalAbs[last] || 0;
+      const lines = ds.absData[last];
+      let stats = stat(fmtLines(lines), 'current lines') +
+                  stat(fmtPct(total > 0 ? lines / total * 100 : 0), 'current share');
+      let rows;
+      if (ds.isOthers) {
+        rows = lastRows(ds.minorStart).map(r => ({ ...r, title: r.email }));
+      } else {
+        const st = CLA_STATUS[ds.claStatus];
+        rows = lastRows(0)
+          .filter(r => r.lines > 0 && claOf(r.name).s === ds.claStatus)
+          .map(r => ({ ...r, title: claTitle(claOf(r.name)) }));
+        stats += stat(rows.length.toLocaleString(), 'authors', true, { note: st.hint });
+      }
+      showListPanel(ds.borderColor, ds.isOthers ? ds.label : 'CLA: ' + ds.label, stats, rows);
+    }
+
+    // The authors of the folder at the last snapshot: the datasets from
+    // rawIdx `from` on, then the members, who have no series.
+    function lastRows(from) {
+      const last = DATA.labels.length - 1;
+      return DATA.datasets.slice(from)
+        .map((ds, i) => ({ name: ds.label, email: ds.email, rawIdx: from + i,
+                           lines: ds.absData[last] || 0, member: null }))
+        .concat((DATA.members || []).map(m => ({ name: m.name, email: m.email, rawIdx: -1,
+                                                 lines: m.finalLines, member: m })));
+    }
+
+    // The panel of an aggregate band: its stats, then its authors by line
+    // count, each opening its own panel. Authors not graphed are dimmed.
+    function showListPanel(color, name, stats, rows) {
+      document.getElementById('panel-color-bar').style.background = color;
+      document.getElementById('panel-name').textContent  = name;
+      document.getElementById('panel-email').textContent = '';
+      document.getElementById('panel-stats').innerHTML   = stats;
+      document.getElementById('panel-sparkline-wrap').style.display = 'none';
+      if (sparkChart) { sparkChart.destroy(); sparkChart = null; }
+
+      rows.sort((a, b) => b.lines - a.lines);
+      const wrap = document.getElementById('panel-members-wrap');
+      wrap.style.display = 'flex';
+      wrap.innerHTML = rows.map((r, i) =>
+        '<div class="member-row" data-row="' + i + '" title="' + esc(r.title) + '"' +
+          (r.member ? ' style="opacity:0.5"' : '') + '>' +
+        '<span class="member-name">' + esc(r.name) + '</span>' +
+        '<span class="member-lines">' + fmtLines(r.lines) + '</span>' +
+        '</div>').join('');
+      wrap.onclick = e => {
+        const el = e.target.closest('.member-row');
+        const r  = el && rows[+el.dataset.row];
+        if (r) r.member ? showMemberPanel(r.member) : showRawPanel(r.rawIdx);
+      };
+      document.getElementById('panel-hint').textContent = 'sorted by current line count — click for details';
+
+      const panel = document.getElementById('author-panel');
+      panel.dataset.authorIdx = '';
+      panel.classList.remove('hidden');
+      selectAuthor(null); // an aggregate — no single row to mark
     }
 
     // showRawPanel: raw index into DATA.datasets — shows full stats + sparkline.
@@ -1662,13 +1792,13 @@
         stat(fmtLines(peak),       'peak lines') +
         stat(fmtPct(peakPct),      'peak share') +
         stat(firstDate,            'first commit', true) +
-        stat(lastDate,             'last commit',  true);
+        stat(lastDate,             'last commit',  true) +
+        claStat(ds.label);
 
       document.getElementById('panel-sparkline-wrap').style.display = '';
       document.getElementById('panel-members-wrap').style.display   = 'none';
-      const inOthers = rawIdx >= currentBands;
       document.getElementById('panel-hint').textContent =
-        inOthers ? 'part of Others — increase bands to show individually' : 'own line count over time';
+        inOthers(rawIdx) ? 'part of Others — increase bands to show individually' : 'own line count over time';
       drawSparkline(rawIdx);
 
       const panel = document.getElementById('author-panel');
@@ -1679,11 +1809,22 @@
       selectAuthor('d' + rawIdx);
     }
 
-    function stat(value, label, full) {
+    // A stat card: opts.color tints its value, opts.note adds a line below.
+    function stat(value, label, full, opts = {}) {
       return '<div class="stat' + (full ? ' full' : '') + '">' +
-        '<div class="stat-value">' + value + '</div>' +
+        '<div class="stat-value"' + (opts.color ? ' style="color:' + opts.color + '"' : '') + '>' +
+          value + '</div>' +
         '<div class="stat-label">' + label + '</div>' +
+        (opts.note ? '<div class="stat-note">' + esc(opts.note) + '</div>' : '') +
         '</div>';
+    }
+
+    // The CLA status of an author, and how it was reached.
+    function claStat(name) {
+      if (!HAS_CLA) return '';
+      const c = claOf(name), st = CLA_STATUS[c.s];
+      return stat(esc(st.label + (c.login ? ' · @' + c.login : '')), 'CLA', true,
+                  { color: st.color, note: c.via || st.hint });
     }
 
     function drawSparkline(idx) {

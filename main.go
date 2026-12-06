@@ -213,6 +213,19 @@ Examples:
 		}
 	}
 
+	// The cla-bot records, matched to the authors once the history is
+	// replayed.
+	claRec := readCLA(absRepo, *branchFlag)
+	switch {
+	case claRec == nil:
+	case claRec.note != "":
+		fmt.Printf("CLA        : cla-bot — %s\n", claRec.note)
+	case claRec.size() == 1:
+		fmt.Println("CLA        : cla-bot, 1 signer in .clabot")
+	default:
+		fmt.Printf("CLA        : cla-bot, %d signers in .clabot\n", claRec.size())
+	}
+
 	trackDirs := make(map[string]bool, len(folderSel.Dirs))
 	for _, d := range folderSel.Dirs {
 		trackDirs[d] = true
@@ -243,6 +256,7 @@ Examples:
 	// 4. Replay history with parallel git workers.
 	var snaps []Snapshot
 	emailToName := make(map[string]string)
+	var authors []string // author email of each commit, with a .clabot
 
 	start := time.Now()
 	i := 0
@@ -250,6 +264,9 @@ Examples:
 	if err := streamLog(absRepo, commits, *workersFlag, filter, func(c CommitMeta, state *State) error {
 		if c.AuthorName != "" {
 			emailToName[c.AuthorEmail] = c.AuthorName
+		}
+		if claRec != nil {
+			authors = append(authors, c.AuthorEmail)
 		}
 
 		pos, onMain := mainPos[c.Hash]
@@ -280,9 +297,19 @@ Examples:
 	fmt.Printf("\n\nDone in %s\n", time.Since(start).Round(time.Millisecond*100))
 	fmt.Printf("Snapshots  : %d\n", len(snaps))
 
+	var cla *claResult
+	if claRec != nil {
+		if cla, err = resolveCLA(absRepo, *branchFlag, claRec, commits, authors, mainPos, emailToName); err != nil {
+			log.Fatalf("CLA: %v", err)
+		}
+		if line := cla.summary(snaps); line != "" {
+			fmt.Printf("CLA        : %s\n", line)
+		}
+	}
+
 	// 5. Build per-folder chart data and render HTML.
-	folders := buildAllFolderData(snaps, emailToName, *maxGraphFlag, folderSel.Dirs, folderSel.Combined)
-	vars := buildTemplateVars(filepath.Base(absRepo), *branchFlag, total, snaps, folders)
+	folders := buildAllFolderData(snaps, emailToName, *maxGraphFlag, folderSel.Dirs, folderSel.Combined, cla)
+	vars := buildTemplateVars(filepath.Base(absRepo), *branchFlag, total, snaps, folders, cla)
 	renderHTML(outFile, vars)
 
 	fmt.Printf("Output     : %s\n", outFile)
