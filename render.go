@@ -57,7 +57,7 @@ func buildTemplateVars(repo, branch string, total int, snaps []Snapshot, folders
 	authorCount := 0
 	lastCommit := ""
 	if len(snaps) > 0 {
-		authorCount = len(snaps[len(snaps)-1].Totals)
+		authorCount = snaps[len(snaps)-1].authorCount
 		// Label format is "YYYY-MM-DD hash7" — extract the short hash.
 		if lbl := snaps[len(snaps)-1].Label; len(lbl) > 11 {
 			lastCommit = lbl[11:]

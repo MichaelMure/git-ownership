@@ -375,22 +375,24 @@ func resolveCLA(repo, branch string, rec *claRecords, commits []commit, authors 
 }
 
 // series returns, per status, the lines its authors hold at each snapshot.
-func (r *claResult) series(snaps []Snapshot) map[string][]float64 {
+func (r *claResult) series(h *history) map[string][]float64 {
 	if r == nil || r.status == nil {
 		return nil
 	}
-	out := make(map[string][]float64, len(claStatuses))
-	for _, s := range claStatuses {
-		out[s] = make([]float64, len(snaps))
+	emails := make(map[string][]string, len(claStatuses))
+	for email := range h.series {
+		status := cmp.Or(r.status[email], claUnknown)
+		emails[status] = append(emails[status], email)
 	}
-	for i, s := range snaps {
-		for email, n := range s.Totals {
-			st := r.status[email]
-			if st == "" {
-				st = claUnknown
-			}
-			out[st][i] += float64(n)
+	out := make(map[string][]float64, len(claStatuses))
+	values := make([]int, len(h.totals))
+	for _, status := range claStatuses {
+		h.values(values, emails[status])
+		lines := make([]float64, len(values))
+		for i, n := range values {
+			lines[i] = float64(n)
 		}
+		out[status] = lines
 	}
 	return out
 }
@@ -464,20 +466,22 @@ func catFiles(repo string, names []string) ([][]byte, error) {
 }
 
 // summary tells, for the console, how the lines of the last snapshot stand.
-func (r *claResult) summary(snaps []Snapshot) string {
-	if r == nil || r.status == nil || len(snaps) == 0 {
+func (r *claResult) summary(h *history) string {
+	if r == nil || r.status == nil || len(h.totals) == 0 {
 		return ""
 	}
-	last := snaps[len(snaps)-1:]
-	series := r.series(last)
-	total := last[0].Total
+	total := h.totals[len(h.totals)-1]
 	if total == 0 {
 		return ""
 	}
+	counts := make(map[string]int, len(claStatuses))
+	for email, n := range h.last {
+		counts[cmp.Or(r.status[email], claUnknown)] += n
+	}
 	var parts []string
 	for _, st := range claStatuses {
-		if n := series[st][0]; n > 0 {
-			parts = append(parts, fmt.Sprintf("%.1f%% %s", n/float64(total)*100, st))
+		if n := counts[st]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%.1f%% %s", float64(n)/float64(total)*100, st))
 		}
 	}
 	return "lines at the last snapshot: " + strings.Join(parts, ", ")

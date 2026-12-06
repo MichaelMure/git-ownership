@@ -5,11 +5,14 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,28 +46,44 @@ type CommitMeta struct {
 // (see pickFolders). Lines are counted with git grep, which leaves binary
 // files out, as the line ownership does.
 func selectFolders(repo, branch string, n int, filter *pathFilter) (folderSelection, error) {
-	out, err := gitCmd(repo, "grep", "-z", "-I", "-c", "", branch, "--")
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		out, err = nil, nil // no text file at all
-	}
+	files, err := countTextLines(context.Background(), repo, branch, nil)
 	if err != nil {
 		return folderSelection{}, err
 	}
-	// Each line is "<branch>:<path>\x00<count>".
-	var files []fileLines
-	for line := range strings.SplitSeq(string(out), "\n") {
-		path, count, ok := strings.Cut(strings.TrimPrefix(line, branch+":"), "\x00")
-		if !ok {
-			continue
-		}
-		lines, err := strconv.Atoi(count)
-		if err != nil {
-			return folderSelection{}, fmt.Errorf("git grep: unexpected count in %q", line)
-		}
-		files = append(files, fileLines{path, lines})
-	}
 	return pickFolders(files, n, filter), nil
+}
+
+func countTextLines(ctx context.Context, repo, ref string, paths []string) ([]fileLines, error) {
+	var files []fileLines
+	args := []string{"--literal-pathspecs", "grep", "--threads=1", "-z", "-I", "-c", "", ref, "--"}
+	args = append(args, paths...)
+	err := readGit(ctx, repo, nil, args, func(stdout io.Reader) error {
+		r := bufio.NewReader(stdout)
+		for {
+			// NUL terminates the path. Only the count ends in a newline.
+			path, err := readNUL(r)
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			count, err := r.ReadString('\n')
+			if err != nil {
+				return err
+			}
+			lines, err := strconv.Atoi(strings.TrimSuffix(count, "\n"))
+			if err != nil {
+				return fmt.Errorf("git grep: unexpected count %q", count)
+			}
+			files = append(files, fileLines{strings.TrimPrefix(path, ref+":"), lines})
+		}
+	})
+	var exitErr *exec.ExitError
+	if err != nil && !(errors.As(err, &exitErr) && exitErr.ExitCode() == 1) {
+		return nil, err
+	}
+	return files, nil
 }
 
 // commit is a node of the history graph.
@@ -77,15 +96,32 @@ type commit struct {
 // children, keeping each line of history together (git's topological order).
 // The last one is the tip of branch.
 func getCommits(repo, branch string) ([]commit, error) {
-	out, err := gitCmd(repo, "rev-list", "--topo-order", "--reverse", "--parents", branch, "--")
+	var commits []commit
+	err := readGit(context.Background(), repo, nil, []string{"rev-list", "--topo-order", "--reverse", "--parents", branch, "--"}, func(stdout io.Reader) error {
+		ids := make(map[string]int)
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 64<<10), 16<<20)
+		for sc.Scan() {
+			f := strings.Fields(sc.Text())
+			if len(f) == 0 {
+				continue
+			}
+			hash := strings.Clone(f[0])
+			parents := make([]string, len(f)-1)
+			for i, p := range f[1:] {
+				if idx, ok := ids[p]; ok {
+					parents[i] = commits[idx].hash
+				} else {
+					parents[i] = strings.Clone(p)
+				}
+			}
+			ids[hash] = len(commits)
+			commits = append(commits, commit{hash, parents})
+		}
+		return sc.Err()
+	})
 	if err != nil {
 		return nil, err
-	}
-	var commits []commit
-	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
-		if f := strings.Fields(line); len(f) > 0 {
-			commits = append(commits, commit{hash: f[0], parents: f[1:]})
-		}
 	}
 	return commits, nil
 }
@@ -97,15 +133,18 @@ func mainLine(commits []commit) map[string]int {
 	if len(commits) == 0 {
 		return nil
 	}
-	firstParent := make(map[string]string, len(commits))
-	for _, c := range commits {
-		if len(c.parents) > 0 {
-			firstParent[c.hash] = c.parents[0]
-		}
-	}
 	var chain []string
-	for h := commits[len(commits)-1].hash; h != ""; h = firstParent[h] {
-		chain = append(chain, h)
+	next := commits[len(commits)-1].hash
+	for i := len(commits) - 1; i >= 0; i-- {
+		c := commits[i]
+		if c.hash != next {
+			continue
+		}
+		chain = append(chain, next)
+		if len(c.parents) == 0 {
+			break
+		}
+		next = c.parents[0]
 	}
 	pos := make(map[string]int, len(chain))
 	for i, h := range chain {
@@ -126,17 +165,18 @@ type hunk struct {
 // fileDiff is the change of one file between two commits. from is the path
 // before ("" for an added file), to the path after ("" for a deleted file).
 type fileDiff struct {
-	from, to string
-	hunks    []hunk
+	from, to     string
+	hunks        []hunk
+	binaryChange bool // Git omitted the hunks because either version was binary
 }
 
 // parsedCommit is a commit with its changes against each of its parents
 // (against the empty tree for a root commit). Parsing is done by the workers,
 // so that the main goroutine only applies the changes.
 type parsedCommit struct {
-	meta  CommitMeta
-	diffs [][]fileDiff
-	err   error
+	inherited []inheritedFile
+	meta      CommitMeta
+	diffs     [][]fileDiff
 }
 
 // ── byte-slice diff header prefixes (avoid sc.Text() allocation per line) ────
@@ -148,7 +188,7 @@ var (
 	bMinus      = []byte("--- ")
 	bPlus       = []byte("+++ ")
 	bHunk       = []byte("@@ ")
-	bDevNull    = []byte("/dev/null")
+	bBinary     = []byte("Binary files ")
 )
 
 // parseHunk parses "@@ -A[,B] +C[,D] @@…" without allocations.
@@ -185,50 +225,83 @@ func parseHunk(b []byte) (h hunk) {
 	return
 }
 
-// ── per-chunk worker ──────────────────────────────────────────────────────────
+// readGit streams stdout and reaps the process, including on parser errors.
+func readGit(ctx context.Context, repo string, stdin io.Reader, args []string, read func(io.Reader) error) error {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = repo
+	cmd.Stdin = stdin
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	parseErr := read(out)
+	out.Close()
+	if err = cmd.Wait(); err != nil && parseErr == nil {
+		return fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
+	}
+	return parseErr
+}
 
-// fetchChunk runs one git diff-tree process over exactly the given commits,
-// in that order, diffing a merge against each of its parents. Parsed commits
-// are sent on the returned channel, which is closed on finish; a failure is
-// sent as a last parsedCommit with err set.
-func fetchChunk(repo string, commits []commit) <-chan parsedCommit {
-	// Room for the whole chunk (and an error): the chunks are applied one
-	// after the other, and a worker that had to wait for its turn would hold
-	// its git process back, leaving one at work at a time.
-	ch := make(chan parsedCommit, len(commits)+1)
-	go func() {
-		defer close(ch)
-		// One input line per diff: "<commit>" against its parent (or the empty
-		// tree), "<merge> <parent>" against each parent of a merge.
-		var in strings.Builder
-		for _, c := range commits {
-			if len(c.parents) < 2 {
-				fmt.Fprintln(&in, c.hash)
-				continue
-			}
-			for _, p := range c.parents {
-				fmt.Fprintln(&in, c.hash, p)
-			}
-		}
-		cmd := exec.Command("git", "-c", "core.quotePath=false", "diff-tree", "--stdin",
-			"--always", "--root", "-p", "-U0", "--find-renames", "--no-color",
-			"--format=%x00%H%x09%ae%x09%an%x09%aI",
-		)
-		cmd.Dir = repo
-		cmd.Stdin = strings.NewReader(in.String())
-		var errBuf bytes.Buffer
-		cmd.Stderr = &errBuf
-		stdout, err := cmd.StdoutPipe()
-		if err == nil {
-			err = cmd.Start()
-		}
-		if err != nil {
-			ch <- parsedCommit{err: err}
-			return
-		}
+func readNUL(r *bufio.Reader) (string, error) {
+	s, err := r.ReadString(0)
+	if err == io.EOF && len(s) > 0 {
+		return "", io.ErrUnexpectedEOF
+	}
+	return strings.TrimSuffix(s, "\x00"), err
+}
 
+func commitHeader(b string) (CommitMeta, error) {
+	fields := strings.SplitN(b, "\t", 4)
+	if len(fields) != 4 {
+		return CommitMeta{}, fmt.Errorf("git diff-tree: unexpected header %q", b)
+	}
+	t, err := time.Parse(time.RFC3339, fields[3])
+	if err != nil {
+		return CommitMeta{}, err
+	}
+	return CommitMeta{fields[0], fields[1], fields[2], t}, nil
+}
+
+// Git C-quotes names containing tabs, newlines, quotes or backslashes.
+func patchPath(b []byte) string {
+	s := string(b)
+	if strings.HasPrefix(s, "\"") {
+		if path, err := strconv.Unquote(s); err == nil {
+			return path
+		}
+	}
+	return s
+}
+
+func readPatches(ctx context.Context, repo string, commits []commit, paths []string, accept func(parsedCommit)) error {
+	if len(commits) == 0 {
+		return nil
+	}
+	var in strings.Builder
+	for _, c := range commits {
+		if len(c.parents) < 2 {
+			fmt.Fprintln(&in, c.hash)
+			continue
+		}
+		for _, p := range c.parents {
+			fmt.Fprintln(&in, c.hash, p)
+		}
+	}
+	args := []string{"--literal-pathspecs", "-c", "core.quotePath=false", "diff-tree", "--stdin",
+		"--always", "--root", "-p", "-U0", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--no-color",
+		"--format=%x00%H%x09%ae%x09%an%x09%aI"}
+	if len(paths) > 0 {
+		args = append(args, "--no-renames", "--")
+		args = append(args, paths...)
+	}
+	return readGit(ctx, repo, strings.NewReader(in.String()), args, func(stdout io.Reader) error {
 		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 64<<20), 64<<20)
+		sc.Buffer(make([]byte, 32<<10), 64<<20)
 
 		next := 0 // index in commits of the commit being read
 		var (
@@ -253,17 +326,11 @@ func fetchChunk(repo string, commits []commit) <-chan parsedCommit {
 			cur.diffs = append(cur.diffs, diffs)
 			diffs = nil
 			if len(cur.diffs) == max(1, len(commits[next].parents)) {
-				ch <- cur
+				accept(cur)
 				cur = parsedCommit{}
 				next++
 			}
 		}
-		fail := func(err error) {
-			stdout.Close()
-			cmd.Wait()
-			ch <- parsedCommit{err: err}
-		}
-
 		for sc.Scan() {
 			b := sc.Bytes()
 			if len(b) == 0 {
@@ -280,17 +347,14 @@ func fetchChunk(repo string, commits []commit) <-chan parsedCommit {
 			content = 0
 			if b[0] == 0 {
 				endDiff()
-				parts := strings.SplitN(string(b[1:]), "\t", 4)
-				if len(parts) != 4 || next >= len(commits) || parts[0] != commits[next].hash {
-					fail(fmt.Errorf("git diff-tree: unexpected header %q", b[1:]))
-					return
-				}
-				t, err := time.Parse(time.RFC3339, parts[3])
+				meta, err := commitHeader(string(b[1:]))
 				if err != nil {
-					fail(fmt.Errorf("git diff-tree: bad date in %q", b[1:]))
-					return
+					return err
 				}
-				cur.meta = CommitMeta{Hash: parts[0], AuthorEmail: parts[1], AuthorName: parts[2], Date: t}
+				if next >= len(commits) || meta.Hash != commits[next].hash {
+					return fmt.Errorf("git diff-tree: unexpected commit %s", meta.Hash)
+				}
+				cur.meta = meta
 				continue
 			}
 
@@ -301,17 +365,20 @@ func fetchChunk(repo string, commits []commit) <-chan parsedCommit {
 			case fd == nil:
 				// Not inside a file's diff.
 			case bytes.HasPrefix(b, bRenameFrom):
-				fd.from = string(b[len(bRenameFrom):])
+				fd.from = patchPath(b[len(bRenameFrom):])
 			case bytes.HasPrefix(b, bRenameTo):
-				fd.to = string(b[len(bRenameTo):])
+				fd.to = patchPath(b[len(bRenameTo):])
+			case bytes.HasPrefix(b, bBinary):
+				if err := fd.binarySummary(b[len(bBinary):]); err != nil {
+					return err
+				}
 			case bytes.HasPrefix(b, bMinus):
-				// git ends the line with a tab when the path has a space.
-				if src := bytes.TrimSuffix(b[len(bMinus):], []byte("\t")); !bytes.Equal(src, bDevNull) && bytes.HasPrefix(src, []byte("a/")) {
-					fd.from = string(src[2:])
+				if path, ok := strings.CutPrefix(patchPath(bytes.TrimSuffix(b[len(bMinus):], []byte("\t"))), "a/"); ok {
+					fd.from = path
 				}
 			case bytes.HasPrefix(b, bPlus):
-				if dst := bytes.TrimSuffix(b[len(bPlus):], []byte("\t")); !bytes.Equal(dst, bDevNull) && bytes.HasPrefix(dst, []byte("b/")) {
-					fd.to = string(dst[2:])
+				if path, ok := strings.CutPrefix(patchPath(bytes.TrimSuffix(b[len(bPlus):], []byte("\t"))), "b/"); ok {
+					fd.to = path
 				}
 			case bytes.HasPrefix(b, bHunk):
 				h := parseHunk(b)
@@ -321,21 +388,14 @@ func fetchChunk(repo string, commits []commit) <-chan parsedCommit {
 		}
 		endDiff()
 		if err := sc.Err(); err != nil {
-			fail(err)
-			return
-		}
-		if err := cmd.Wait(); err != nil {
-			ch <- parsedCommit{err: fmt.Errorf("git diff-tree: %w — %s", err, strings.TrimSpace(errBuf.String()))}
-			return
+			return err
 		}
 		if next != len(commits) {
-			ch <- parsedCommit{err: fmt.Errorf("git diff-tree: got %d commits out of %d", next, len(commits))}
+			return fmt.Errorf("git diff-tree: got %d commits out of %d", next, len(commits))
 		}
-	}()
-	return ch
+		return nil
+	})
 }
-
-// ── parallel coordinator ──────────────────────────────────────────────────────
 
 // streamLog replays commits (in the order of getCommits) and calls fn with
 // each commit and the ownership state of its tree. The diffs are fetched by
@@ -345,26 +405,45 @@ func fetchChunk(repo string, commits []commit) <-chan parsedCommit {
 // Each commit starts from the state of its first parent. A state is kept only
 // while one of its commit's children is still to be replayed, and handed over
 // to the last one, so that only the branches being replayed side by side are
-// held in memory. fn must not keep the state.
-func streamLog(repo string, commits []commit, workers int, filter *pathFilter, fn func(CommitMeta, *State) error) error {
+// held in memory. Author totals follow the main line. fn must not retain st.
+func streamLog(repo string, commits []commit, main map[string]int, workers int, filter *pathFilter, dirs []string, fn func(CommitMeta, *State) error) error {
 	if len(commits) == 0 {
 		return nil
 	}
 	workers = max(1, min(workers, len(commits)))
 
-	// Split commits into workers chunks; last chunk absorbs the remainder.
-	// Launch all workers now so git processes overlap with each other
-	// and with our application work.
-	chunkSize := len(commits) / workers
-	channels := make([]<-chan parsedCommit, workers)
-	for k := range channels {
-		end := (k + 1) * chunkSize
-		if k == workers-1 {
-			end = len(commits)
-		}
-		channels[k] = fetchChunk(repo, commits[k*chunkSize:end])
+	// Bound both the work in flight and the distance parsers can get ahead
+	// of replay. A slow early merge cannot buffer the rest of the history.
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	const batchSize = 128
+	type batch struct {
+		commits []parsedCommit
+		err     error
 	}
-
+	var channels []chan batch
+	pending := commits
+	enqueue := func() {
+		if len(pending) == 0 {
+			return
+		}
+		size := min(batchSize, len(pending))
+		group := pending[:size]
+		pending = pending[size:]
+		ch := make(chan batch, 1)
+		channels = append(channels, ch)
+		wg.Go(func() {
+			parsed, err := fetchChunk(ctx, repo, group)
+			ch <- batch{parsed, err}
+		})
+	}
+	for range workers {
+		enqueue()
+	}
 	children := make(map[string]int, len(commits))
 	for _, c := range commits {
 		for _, p := range c.parents {
@@ -372,13 +451,19 @@ func streamLog(repo string, commits []commit, workers int, filter *pathFilter, f
 		}
 	}
 	states := make(map[string]*State)
-
+	base := newState(filter)
+	folders := make(map[string]map[string]int, len(dirs))
+	for _, d := range dirs {
+		folders[d] = make(map[string]int)
+	}
 	i := 0
-	for _, ch := range channels {
-		for pc := range ch {
-			if pc.err != nil {
-				return pc.err
-			}
+	for len(channels) > 0 {
+		b := <-channels[0]
+		channels = channels[1:]
+		if b.err != nil {
+			return b.err
+		}
+		for _, pc := range b.commits {
 			c := commits[i]
 			i++
 			if pc.meta.Hash != c.hash {
@@ -389,20 +474,24 @@ func streamLog(repo string, commits []commit, workers int, filter *pathFilter, f
 			for j, p := range c.parents {
 				parents[j] = states[p]
 				if parents[j] == nil {
-					parents[j] = newState(filter) // outside a shallow clone
+					parents[j] = &State{index: base.index} // outside a shallow clone
 				}
 			}
 			var st *State
 			switch {
 			case len(parents) == 0:
-				st = newState(filter)
+				st = &State{index: base.index}
 			case children[c.parents[0]] == 1:
 				st = parents[0] // last child: take it over
 			default:
 				st = parents[0].clone()
 			}
+			st.Totals, st.folders = nil, nil
+			if _, onMain := main[c.hash]; onMain {
+				st.Totals, st.folders = base.Totals, folders
+			}
 			if len(parents) > 1 {
-				st.applyMerge(pc.meta.AuthorEmail, parents, pc.diffs)
+				st.applyMerge(pc.meta.AuthorEmail, parents, pc.diffs, pc.inherited)
 			} else {
 				st.applyDiff(pc.meta.AuthorEmail, pc.diffs[0])
 			}
@@ -419,6 +508,7 @@ func streamLog(repo string, commits []commit, workers int, filter *pathFilter, f
 				return err
 			}
 		}
+		enqueue()
 	}
 	return nil
 }

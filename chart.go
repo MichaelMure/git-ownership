@@ -11,10 +11,8 @@ import (
 )
 
 type Snapshot struct {
-	Label     string
-	Totals    map[string]int            // global author → lines
-	Total     int                       // total lines across all authors
-	DirTotals map[string]map[string]int // root-dir → author → lines (not serialised)
+	Label       string
+	authorCount int
 }
 
 // folderData is one entry in the per-folder chart array embedded in the HTML.
@@ -29,16 +27,17 @@ type folderData struct {
 // buildAllFolderData builds chart data for "/" (whole repo) followed by one
 // entry per selected directory, in the order provided by selectedDirs, then
 // one chartless entry per combined directory.
-func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBands int, selectedDirs, combinedDirs []string, cla *claResult) []folderData {
+func buildAllFolderData(hist map[string]*history, snaps []Snapshot, emailToName map[string]string, maxBands int, selectedDirs, combinedDirs []string, cla *claResult) []folderData {
 	// Compute a stable global author ranking from the root-level snapshots so
 	// that every folder uses the same dataset order and palette colours.
 	nameTotals := make(map[string]int)
-	for _, s := range snaps {
-		for email, n := range s.Totals {
-			nameTotals[nameKey(displayName(emailToName, email))] += n
-		}
+	for email, n := range hist["/"].sums {
+		nameTotals[nameKey(displayName(emailToName, email))] += n
 	}
-	type nameTotal struct{ name string; total int }
+	type nameTotal struct {
+		name  string
+		total int
+	}
 	ranked := make([]nameTotal, 0, len(nameTotals))
 	for name, total := range nameTotals {
 		ranked = append(ranked, nameTotal{name, total})
@@ -54,21 +53,12 @@ func buildAllFolderData(snaps []Snapshot, emailToName map[string]string, maxBand
 		globalRank[nt.name] = i
 	}
 
-	rootChart := buildChart(snaps, emailToName, maxBands, globalRank)
-	rootChart.CLA = cla.series(snaps)
+	rootChart := buildChart(hist["/"], snaps, emailToName, maxBands, globalRank)
+	rootChart.CLA = cla.series(hist["/"])
 	folders := []folderData{{Path: "/", Chart: &rootChart}}
 	for _, dir := range selectedDirs {
-		dirSnaps := make([]Snapshot, len(snaps))
-		for i, s := range snaps {
-			totals := s.DirTotals[dir]
-			total := 0
-			for _, n := range totals {
-				total += n
-			}
-			dirSnaps[i] = Snapshot{Label: s.Label, Totals: totals, Total: total}
-		}
-		chart := buildChart(dirSnaps, emailToName, maxBands, globalRank)
-		chart.CLA = cla.series(dirSnaps)
+		chart := buildChart(hist[dir], snaps, emailToName, maxBands, globalRank)
+		chart.CLA = cla.series(hist[dir])
 		folders = append(folders, folderData{Path: dir, Chart: &chart})
 	}
 	for _, dir := range combinedDirs {
@@ -124,7 +114,7 @@ type member struct {
 type chartData struct {
 	Labels   []string       `json:"labels"`
 	Datasets []chartDataset `json:"datasets"`
-	TotalAbs []float64      `json:"totalAbs"` // total lines across ALL authors per snapshot (incl. excluded)
+	TotalAbs []float64      `json:"totalAbs"`          // total lines across ALL authors per snapshot (incl. excluded)
 	Members  []member       `json:"members,omitempty"` // excluded authors: searchable but no time-series
 	// Lines per CLA status at each snapshot, with CLA records.
 	CLA map[string][]float64 `json:"cla,omitempty"`
@@ -151,23 +141,9 @@ func hexPastel(hex string) string {
 	)
 }
 
-func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, globalRank map[string]int) chartData {
-	// sumSnap returns the total lines across a slice of emails at one snapshot.
-	sumSnap := func(s Snapshot, emails []string) int {
-		n := 0
-		for _, e := range emails {
-			n += s.Totals[e]
-		}
-		return n
-	}
-
-	// Collect per-email totals (sum across all snapshots — proxy for ranking).
-	emailTotals := make(map[string]int)
-	for _, s := range snaps {
-		for a, n := range s.Totals {
-			emailTotals[a] += n
-		}
-	}
+func buildChart(hist *history, snaps []Snapshot, emailToName map[string]string, maxBands int, globalRank map[string]int) chartData {
+	emailTotals := hist.sums
+	vals := make([]int, len(snaps))
 
 	// Merge emails that share the same normalised display name into one entry.
 	type group struct {
@@ -200,9 +176,15 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 	sort.Slice(groups, func(i, j int) bool {
 		ri, oki := globalRank[nameKey(groups[i].name)]
 		rj, okj := globalRank[nameKey(groups[j].name)]
-		if oki && okj { return ri < rj }
-		if oki { return true }
-		if okj { return false }
+		if oki && okj {
+			return ri < rj
+		}
+		if oki {
+			return true
+		}
+		if okj {
+			return false
+		}
 		return groups[i].total > groups[j].total
 	})
 
@@ -229,11 +211,12 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 		color := palette[rank%len(palette)]
 		pct := make([]float64, len(snaps))
 		abs := make([]float64, len(snaps))
-		for j, s := range snaps {
-			v := sumSnap(s, g.emails)
+		hist.values(vals, g.emails)
+		for j := range snaps {
+			v := vals[j]
 			abs[j] = float64(v)
-			if s.Total > 0 {
-				pct[j] = float64(v) / float64(s.Total) * 100
+			if hist.totals[j] > 0 {
+				pct[j] = float64(v) / float64(hist.totals[j]) * 100
 			}
 		}
 		ds = append(ds, chartDataset{
@@ -250,8 +233,8 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 	}
 
 	totalAbs := make([]float64, len(snaps))
-	for j, s := range snaps {
-		totalAbs[j] = float64(s.Total)
+	for j := range snaps {
+		totalAbs[j] = float64(hist.totals[j])
 	}
 
 	// Build the searchable members list from excluded groups.
@@ -261,8 +244,9 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 		var peakShare float64
 		var prevV int
 		var firstDate, lastDate string
+		hist.values(vals, g.emails)
 		for j, s := range snaps {
-			v := sumSnap(s, g.emails)
+			v := vals[j]
 			if v > 0 && firstDate == "" {
 				firstDate = s.Label[:10]
 			}
@@ -272,8 +256,8 @@ func buildChart(snaps []Snapshot, emailToName map[string]string, maxBands int, g
 			if v > peak {
 				peak = v
 			}
-			if s.Total > 0 {
-				if share := float64(v) / float64(s.Total) * 100; share > peakShare {
+			if hist.totals[j] > 0 {
+				if share := float64(v) / float64(hist.totals[j]) * 100; share > peakShare {
 					peakShare = share
 				}
 			}

@@ -3,14 +3,14 @@
 package main
 
 import (
-	"maps"
 	"math"
+	"slices"
 	"strings"
 )
 
 // Seg is a run of N consecutive lines all owned by the same author.
 type Seg struct {
-	Author string
+	Author uint32
 	N      int
 }
 
@@ -30,236 +30,262 @@ func mergeSegs(in []Seg) []Seg {
 	return out
 }
 
-// deleteRange removes `count` lines starting at `pos` (0-indexed).
-// Returns the updated segments and a map of author → lines removed.
-func deleteRange(segs []Seg, pos, count int) ([]Seg, map[string]int) {
-	removed := make(map[string]int)
-	if count == 0 || len(segs) == 0 {
-		return segs, removed
-	}
-	end := pos + count
-	out := make([]Seg, 0, len(segs))
-	cur := 0
-	for _, s := range segs {
-		hi := cur + s.N
-		if hi <= pos || cur >= end {
-			out = append(out, s) // entirely outside deletion zone
-		} else {
-			if cur < pos { // prefix before zone
-				out = append(out, Seg{s.Author, pos - cur})
-			}
-			dFrom := max(cur, pos)
-			dTo := min(hi, end)
-			removed[s.Author] += dTo - dFrom
-			if hi > end { // suffix after zone
-				out = append(out, Seg{s.Author, hi - end})
-			}
-		}
-		cur = hi
-	}
-	return mergeSegs(out), removed
+// A file version is immutable. Branches share its runs until the file changes.
+type fileVersion struct {
+	runs  []Seg
+	lines int
 }
 
-// insertAt inserts `count` lines by `author` at position `pos` (0-indexed).
-func insertAt(segs []Seg, pos int, author string, count int) []Seg {
-	if count == 0 {
-		return segs
-	}
-	out := make([]Seg, 0, len(segs)+2)
-	cur := 0
-	done := false
-	for _, s := range segs {
-		if !done && cur+s.N >= pos {
-			pre := pos - cur
-			if pre > 0 {
-				out = append(out, Seg{s.Author, pre})
-			}
-			out = append(out, Seg{author, count})
-			suf := s.N - pre
-			if suf > 0 {
-				out = append(out, Seg{s.Author, suf})
-			}
-			done = true
-		} else {
-			out = append(out, s)
-		}
-		cur += s.N
-	}
-	if !done {
-		out = append(out, Seg{author, count})
-	}
-	return mergeSegs(out)
+// IDs are local to one replay. The tables are shared by all its branches.
+type ownershipIndex struct {
+	filter     *pathFilter
+	paths      map[string]int
+	authorIDs  map[string]uint32
+	emails     []string
+	generation uint64
 }
 
-// State is the full ownership picture of the repo at a point in time.
-//
-// Files excluded by the filter are still replayed into Untracked, but don't
-// count towards Totals. That way a file moved across the filter boundary keeps
-// its original authors, and filtering never changes who owns a line.
+func (ix *ownershipIndex) author(email string) uint32 {
+	if id, ok := ix.authorIDs[email]; ok {
+		return id
+	}
+	id := uint32(len(ix.emails))
+	ix.emails = append(ix.emails, email)
+	ix.authorIDs[email] = id
+	return id
+}
+
+func (ix *ownershipIndex) nextGeneration() uint64 {
+	ix.generation++
+	return ix.generation
+}
+
+// Two levels of 64-entry pages index files by path ID. A fork shares pages;
+// its first write to a page copies only that page and its directory.
+const pageSize = 64
+
+type filePage struct {
+	generation uint64
+	files      [pageSize]*fileVersion
+}
+type pageDirectory struct {
+	generation uint64
+	pages      [pageSize]*filePage
+}
+
 type State struct {
-	Files     map[string][]Seg // tracked filepath → RLE ownership
-	Untracked map[string][]Seg // excluded filepath → RLE ownership
-	Totals    map[string]int   // author email → total lines in tracked files
-
-	filter *pathFilter
+	index       *ownershipIndex
+	directories []*pageDirectory
+	generation  uint64
+	lines       int                       // tracked lines in this commit's tree, including on side branches
+	Totals      map[string]int            // author totals when this tree is being charted
+	folders     map[string]map[string]int // selected directory → author totals
 }
 
 func newState(filter *pathFilter) *State {
 	return &State{
-		Files:     make(map[string][]Seg),
-		Untracked: make(map[string][]Seg),
-		Totals:    make(map[string]int),
-		filter:    filter,
+		index: &ownershipIndex{
+			filter:    filter,
+			paths:     make(map[string]int),
+			authorIDs: make(map[string]uint32),
+		},
+		Totals: make(map[string]int),
 	}
 }
 
-// filesFor returns the map holding file, and whether it counts towards Totals.
-func (st *State) filesFor(file string) (map[string][]Seg, bool) {
-	if st.filter.excluded(file) {
-		return st.Untracked, false
-	}
-	return st.Files, true
+func (st *State) clone() *State {
+	st.generation = st.index.nextGeneration()
+	child := *st
+	child.generation = st.index.nextGeneration()
+	child.directories = slices.Clone(st.directories)
+	return &child
 }
 
-func (st *State) subTotal(author string, n int) {
-	st.Totals[author] -= n
-	if st.Totals[author] <= 0 {
-		delete(st.Totals, author)
+func (st *State) version(id int) *fileVersion {
+	top := id / (pageSize * pageSize)
+	if top >= len(st.directories) || st.directories[top] == nil {
+		return nil
 	}
+	page := st.directories[top].pages[id/pageSize%pageSize]
+	if page == nil {
+		return nil
+	}
+	return page.files[id%pageSize]
 }
 
-func (st *State) totalLines() int {
-	n := 0
-	for _, v := range st.Totals {
-		n += v
-	}
-	return n
-}
-
-func (st *State) copyTotals() map[string]int {
-	m := make(map[string]int, len(st.Totals))
-	for k, v := range st.Totals {
-		m[k] = v
-	}
-	return m
-}
-
-// applyHunk applies one diff hunk to a single file.
-//
-// oldStart is the 1-indexed line number in the pre-patch file.
-// offset is the running delta for this file in this diff (caller must track).
-//
-// After a deletion of D lines and insertion of A lines:
-//
-//	offset += A - D
-func (st *State) applyHunk(file string, oldStart, oldCount, newCount int, author string, offset *int) {
-	files, tracked := st.filesFor(file)
-	segs := files[file]
-
-	if oldCount > 0 {
-		delPos := oldStart - 1 + *offset
-		if delPos < 0 {
-			delPos = 0
+func (st *State) file(path string) []Seg {
+	if id, ok := st.index.paths[path]; ok {
+		if v := st.version(id); v != nil {
+			return v.runs
 		}
-		newSegs, removed := deleteRange(segs, delPos, oldCount)
-		segs = newSegs
-		if tracked {
-			for a, n := range removed {
-				st.subTotal(a, n)
+	}
+	return nil
+}
+
+func (st *State) write(id int, file *fileVersion) {
+	top := id / (pageSize * pageSize)
+	if top >= len(st.directories) {
+		st.directories = append(st.directories, make([]*pageDirectory, top+1-len(st.directories))...)
+	}
+	dir := st.directories[top]
+	if dir == nil || dir.generation != st.generation {
+		owned := new(pageDirectory)
+		if dir != nil {
+			*owned = *dir
+		}
+		owned.generation = st.generation
+		st.directories[top] = owned
+		dir = owned
+	}
+	mid := id / pageSize % pageSize
+	page := dir.pages[mid]
+	if page == nil || page.generation != st.generation {
+		owned := new(filePage)
+		if page != nil {
+			*owned = *page
+		}
+		owned.generation = st.generation
+		dir.pages[mid] = owned
+		page = owned
+	}
+	page.files[id%pageSize] = file
+}
+
+func (st *State) setFile(path string, runs []Seg) {
+	id, known := st.index.paths[path]
+	if !known {
+		if len(runs) == 0 {
+			return
+		}
+		id = len(st.index.paths)
+		st.index.paths[path] = id
+	}
+	old := st.version(id)
+	var next *fileVersion
+	if len(runs) > 0 {
+		next = &fileVersion{runs, segsLen(runs)}
+	}
+	if old == nil && next == nil {
+		return
+	}
+	st.write(id, next)
+	if st.index.filter.excluded(path) {
+		return
+	}
+	var removed []Seg
+	if old != nil {
+		st.lines -= old.lines
+		removed = old.runs
+	}
+	if next != nil {
+		st.lines += next.lines
+	}
+	if st.Totals == nil {
+		return
+	}
+	update := func(totals map[string]int) {
+		for _, s := range removed {
+			email := st.index.emails[s.Author]
+			totals[email] -= s.N
+			if totals[email] == 0 {
+				delete(totals, email)
+			}
+		}
+		for _, s := range runs {
+			totals[st.index.emails[s.Author]] += s.N
+		}
+	}
+	update(st.Totals)
+	for {
+		i := strings.LastIndexByte(path, '/')
+		if i < 0 {
+			break
+		}
+		path = path[:i]
+		if totals := st.folders[path]; totals != nil {
+			update(totals)
+		}
+	}
+}
+
+type fileChange struct {
+	from, to string
+	runs     []Seg
+}
+
+// Read all source files before applying the changes. A rename can reuse a
+// path another file vacates in the same commit.
+func (st *State) replaceFiles(changes []fileChange) {
+	for _, c := range changes {
+		if c.from != "" && c.from != c.to {
+			st.setFile(c.from, nil)
+		}
+	}
+	for _, c := range changes {
+		if c.to != "" {
+			st.setFile(c.to, c.runs)
+		}
+	}
+}
+
+func (st *State) applyDiff(email string, diffs []fileDiff) {
+	author := st.index.author(email)
+	changes := make([]fileChange, 0, len(diffs))
+	for _, fd := range diffs {
+		var runs []Seg
+		if fd.to != "" {
+			if fd.from != "" {
+				runs = st.file(fd.from)
+			}
+			if len(fd.hunks) > 0 {
+				runs = patchFile(runs, fd.hunks, author)
+			}
+		}
+		changes = append(changes, fileChange{fd.from, fd.to, runs})
+	}
+	st.replaceFiles(changes)
+}
+
+// patchFile reads the original ownership runs in order, copying unchanged
+// spans and substituting the author for the added lines in each hunk.
+func patchFile(old []Seg, hunks []hunk, author uint32) []Seg {
+	out := make([]Seg, 0, len(old)+len(hunks))
+	add := func(s Seg) {
+		if s.N == 0 {
+			return
+		}
+		if len(out) > 0 && out[len(out)-1].Author == s.Author {
+			out[len(out)-1].N += s.N
+		} else {
+			out = append(out, s)
+		}
+	}
+	pos, skipped := 0, 0
+	advance := func(end int, keep bool) {
+		for pos < end && len(old) > 0 {
+			count := min(old[0].N-skipped, end-pos)
+			if keep {
+				add(Seg{old[0].Author, count})
+			}
+			pos += count
+			skipped += count
+			if skipped == old[0].N {
+				old = old[1:]
+				skipped = 0
 			}
 		}
 	}
-
-	if newCount > 0 {
-		var insertPos int
-		if oldCount == 0 {
-			// Pure insertion: git says "after line oldStart" → 0-indexed = oldStart
-			insertPos = oldStart + *offset
-		} else {
-			// Replacement: insert where we just deleted
-			insertPos = oldStart - 1 + *offset
+	for _, h := range hunks {
+		start := h.oldStart
+		if h.oldCount > 0 {
+			start--
 		}
-		if insertPos < 0 {
-			insertPos = 0
-		}
-		segs = insertAt(segs, insertPos, author, newCount)
-		if tracked {
-			st.Totals[author] += newCount
-		}
+		advance(start, true)
+		advance(start+h.oldCount, false)
+		add(Seg{author, h.newCount})
 	}
-
-	*offset += newCount - oldCount
-
-	if len(segs) == 0 {
-		delete(files, file)
-	} else {
-		files[file] = segs
-	}
-}
-
-// clone returns an independent copy of the state. Segment slices are shared:
-// they are never modified in place, only replaced.
-func (st *State) clone() *State {
-	return &State{
-		Files:     maps.Clone(st.Files),
-		Untracked: maps.Clone(st.Untracked),
-		Totals:    maps.Clone(st.Totals),
-		filter:    st.filter,
-	}
-}
-
-// file returns the ownership of file, tracked or not.
-func (st *State) file(file string) []Seg {
-	files, _ := st.filesFor(file)
-	return files[file]
-}
-
-// setFile replaces the ownership of file (nil removes it), updating Totals.
-func (st *State) setFile(file string, segs []Seg) {
-	files, tracked := st.filesFor(file)
-	if tracked {
-		for _, s := range files[file] {
-			st.subTotal(s.Author, s.N)
-		}
-		for _, s := range segs {
-			st.Totals[s.Author] += s.N
-		}
-	}
-	if len(segs) == 0 {
-		delete(files, file)
-	} else {
-		files[file] = segs
-	}
-}
-
-// applyDiff applies the changes a commit by author made to its only parent:
-// new lines are the author's, the others keep their owner.
-func (st *State) applyDiff(author string, diffs []fileDiff) {
-	// Move renamed files first, all at once, so that files trading names
-	// don't overwrite each other. A file moved across the filter boundary
-	// keeps its authors, and its lines join or leave Totals.
-	moved := make([][]Seg, len(diffs))
-	for i, fd := range diffs {
-		if fd.from != "" && fd.to != "" && fd.from != fd.to {
-			moved[i] = st.file(fd.from)
-			st.setFile(fd.from, nil)
-		}
-	}
-	for i, fd := range diffs {
-		switch {
-		case fd.to == "":
-			st.setFile(fd.from, nil)
-			continue
-		case fd.from == "":
-			st.setFile(fd.to, nil) // a new file starts empty
-		case fd.from != fd.to:
-			st.setFile(fd.to, moved[i])
-		}
-		off := 0
-		for _, h := range fd.hunks {
-			st.applyHunk(fd.to, h.oldStart, h.oldCount, h.newCount, author, &off)
-		}
-	}
+	advance(math.MaxInt, true)
+	return out
 }
 
 // applyMerge turns st, the state of a merge's first parent, into the state of
@@ -268,7 +294,20 @@ func (st *State) applyDiff(author string, diffs []fileDiff) {
 // from a parent keeps that parent's owners; otherwise a line keeps its owner
 // from the first parent where it is unchanged. Lines found in no parent, such
 // as conflict resolutions, are the merge author's.
-func (st *State) applyMerge(author string, parents []*State, diffs [][]fileDiff) {
+func (st *State) applyMerge(email string, parents []*State, diffs [][]fileDiff, inherited []inheritedFile) {
+	changes := make([]fileChange, 0, len(inherited))
+	for _, f := range inherited {
+		var runs []Seg
+		if f.to != "" {
+			runs = parents[f.parent].file(f.source)
+		}
+		changes = append(changes, fileChange{f.from, f.to, runs})
+	}
+	if len(diffs) == 0 {
+		st.replaceFiles(changes)
+		return
+	}
+	author := st.index.author(email)
 	// Changes from the other parents, by path in the merge.
 	changed := make([]map[string]*fileDiff, len(parents))
 	for j := 1; j < len(parents); j++ {
@@ -344,15 +383,10 @@ func (st *State) applyMerge(author string, parents []*State, diffs [][]fileDiff)
 	// Rebuild every file the merge changed relative to its first parent, all
 	// from the parents' states, before writing anything to st (which can be
 	// the first parent's state itself).
-	type change struct {
-		from, to string
-		segs     []Seg
-	}
-	changes := make([]change, 0, len(diffs[0]))
 	for _, fd := range diffs[0] {
-		c := change{from: fd.from, to: fd.to}
+		c := fileChange{from: fd.from, to: fd.to}
 		if segs, ok := asIs(fd); ok {
-			c.segs = segs
+			c.runs = segs
 		} else if fd.to != "" {
 			var old []Seg
 			if fd.from != "" {
@@ -368,20 +402,11 @@ func (st *State) applyMerge(author string, parents []*State, diffs [][]fileDiff)
 					segs = append(segs, lines(old, p.old, p.to-p.from)...)
 				}
 			}
-			c.segs = mergeSegs(segs)
+			c.runs = mergeSegs(segs)
 		}
 		changes = append(changes, c)
 	}
-	for _, c := range changes {
-		if c.from != "" {
-			st.setFile(c.from, nil)
-		}
-	}
-	for _, c := range changes {
-		if c.to != "" {
-			st.setFile(c.to, c.segs)
-		}
-	}
+	st.replaceFiles(changes)
 }
 
 // linePiece is a run [from, to) of lines on the new side of a diff: unchanged
@@ -443,34 +468,4 @@ func segsLen(segs []Seg) int {
 		n += s.N
 	}
 	return n
-}
-
-// computeDirTotals returns per-directory author line counts for a targeted set
-// of directories. Only directories present in trackDirs are computed, so the
-// caller controls memory by passing only the directories it cares about.
-func (st *State) computeDirTotals(trackDirs map[string]bool) map[string]map[string]int {
-	result := make(map[string]map[string]int)
-	for file, segs := range st.Files {
-		// Walk every ancestor directory of this file (deepest → shallowest).
-		prefix := file
-		for {
-			i := strings.LastIndexByte(prefix, '/')
-			if i <= 0 {
-				break
-			}
-			prefix = prefix[:i]
-			if !trackDirs[prefix] {
-				continue
-			}
-			m := result[prefix]
-			if m == nil {
-				m = make(map[string]int)
-				result[prefix] = m
-			}
-			for _, seg := range segs {
-				m[seg.Author] += seg.N
-			}
-		}
-	}
-	return result
 }

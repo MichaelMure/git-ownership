@@ -1,17 +1,4 @@
 // git-ownership: visualise % of code per author over every commit in a repo.
-//
-// Strategy: replay git history incrementally.
-//   - Fetch all commits in topological order, split into N chunks.
-//   - Run N parallel git diff-tree workers; each pre-parses its chunk into
-//     lightweight per-file diffs (against every parent, for a merge).
-//   - Main goroutine applies chunks in order to RLE ownership states, one
-//     per branch being replayed; merges keep the owners of the lines they
-//     take from each parent, as git blame does.
-//   - Record a snapshot every stride commits along the main line (first
-//     parents from the tip).
-//
-// Cost: O(total lines changed) across N parallel git processes.
-
 package main
 
 import (
@@ -226,9 +213,9 @@ Examples:
 		fmt.Printf("CLA        : cla-bot, %d signers in .clabot\n", claRec.size())
 	}
 
-	trackDirs := make(map[string]bool, len(folderSel.Dirs))
-	for _, d := range folderSel.Dirs {
-		trackDirs[d] = true
+	hist := map[string]*history{"/": {}}
+	for _, dir := range folderSel.Dirs {
+		hist[dir] = new(history)
 	}
 
 	// 2. Fetch commits and determine snapshot stride. Snapshots follow the
@@ -261,23 +248,24 @@ Examples:
 	start := time.Now()
 	i := 0
 
-	if err := streamLog(absRepo, commits, *workersFlag, filter, func(c CommitMeta, state *State) error {
+	if err := streamLog(absRepo, commits, mainPos, *workersFlag, filter, folderSel.Dirs, func(c CommitMeta, state *State) error {
 		if c.AuthorName != "" {
 			emailToName[c.AuthorEmail] = c.AuthorName
 		}
-		if claRec != nil {
-			authors = append(authors, c.AuthorEmail)
+		if claRec != nil && claRec.note == "" {
+			// Share the email strings already held by the replay.
+			id := state.index.author(c.AuthorEmail)
+			authors = append(authors, state.index.emails[id])
 		}
 
 		pos, onMain := mainPos[c.Hash]
 		wantSnap := onMain && (pos == 0 || pos == len(mainPos)-1 || (pos+1)%stride == 0)
 		if wantSnap {
-			snaps = append(snaps, Snapshot{
-				Label:     c.Date.Format("2006-01-02") + " " + c.Hash[:7],
-				Totals:    state.copyTotals(),
-				Total:     state.totalLines(),
-				DirTotals: state.computeDirTotals(trackDirs),
-			})
+			hist["/"].capture(state.Totals)
+			for _, dir := range folderSel.Dirs {
+				hist[dir].capture(state.folders[dir])
+			}
+			snaps = append(snaps, Snapshot{Label: c.Date.Format("2006-01-02") + " " + c.Hash[:7], authorCount: len(state.Totals)})
 		}
 
 		if (i+1)%200 == 0 || i == total-1 {
@@ -286,7 +274,7 @@ Examples:
 			remaining := float64(total-i-1) / rate
 			eta := time.Duration(remaining) * time.Second
 			fmt.Printf("\r[%d/%d] %.0f commits/s  ETA %-8s  lines tracked: %-8d",
-				i+1, total, rate, eta.Round(time.Second), state.totalLines())
+				i+1, total, rate, eta.Round(time.Second), state.lines)
 		}
 		i++
 		return nil
@@ -302,13 +290,13 @@ Examples:
 		if cla, err = resolveCLA(absRepo, *branchFlag, claRec, commits, authors, mainPos, emailToName); err != nil {
 			log.Fatalf("CLA: %v", err)
 		}
-		if line := cla.summary(snaps); line != "" {
+		if line := cla.summary(hist["/"]); line != "" {
 			fmt.Printf("CLA        : %s\n", line)
 		}
 	}
 
 	// 5. Build per-folder chart data and render HTML.
-	folders := buildAllFolderData(snaps, emailToName, *maxGraphFlag, folderSel.Dirs, folderSel.Combined, cla)
+	folders := buildAllFolderData(hist, snaps, emailToName, *maxGraphFlag, folderSel.Dirs, folderSel.Combined, cla)
 	vars := buildTemplateVars(filepath.Base(absRepo), *branchFlag, total, snaps, folders, cla)
 	renderHTML(outFile, vars)
 
