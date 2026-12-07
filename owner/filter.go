@@ -1,10 +1,11 @@
-package main
+package owner
 
 import (
 	"errors"
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -37,6 +38,11 @@ var defaultExcludes = []string{
 	// Minified and bundled code, source maps. Only the JavaScript of dist/:
 	// it also holds hand-written packaging, or Go's cmd/dist.
 	"*.min.js", "*.min.css", "*.js.map", "*.css.map", "**/dist/**/*.js",
+}
+
+// DefaultExcludes returns a copy of the path patterns excluded by default.
+func DefaultExcludes() []string {
+	return slices.Clone(defaultExcludes)
 }
 
 // shadowedIncludes returns the include patterns that name something the

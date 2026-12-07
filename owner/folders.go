@@ -1,6 +1,6 @@
 // folders.go — choosing which folders get their own breakdown.
 
-package main
+package owner
 
 import (
 	"slices"

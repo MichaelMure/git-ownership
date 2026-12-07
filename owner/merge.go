@@ -1,4 +1,4 @@
-package main
+package owner
 
 import (
 	"bufio"
@@ -20,7 +20,7 @@ type inheritedFile struct {
 }
 
 type mergePlan struct {
-	meta         CommitMeta
+	meta         commitMeta
 	parents      [][]rawFile
 	checkRenames bool
 	inherited    []inheritedFile

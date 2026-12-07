@@ -1,6 +1,6 @@
 // chart.go — snapshot types and chart data builder.
 
-package main
+package owner
 
 import (
 	"fmt"
@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-type Snapshot struct {
+type snapshot struct {
 	Label       string
 	authorCount int
 }
@@ -27,7 +27,7 @@ type folderData struct {
 // buildAllFolderData builds chart data for "/" (whole repo) followed by one
 // entry per selected directory, in the order provided by selectedDirs, then
 // one chartless entry per combined directory.
-func buildAllFolderData(hist map[string]*history, snaps []Snapshot, emailToName map[string]string, maxBands int, selectedDirs, combinedDirs []string, cla *claResult) []folderData {
+func buildAllFolderData(hist map[string]*history, snaps []snapshot, emailToName map[string]string, maxBands int, selectedDirs, combinedDirs []string, cla *claResult) []folderData {
 	// Compute a stable global author ranking from the root-level snapshots so
 	// that every folder uses the same dataset order and palette colours.
 	nameTotals := make(map[string]int)
@@ -141,7 +141,7 @@ func hexPastel(hex string) string {
 	)
 }
 
-func buildChart(hist *history, snaps []Snapshot, emailToName map[string]string, maxBands int, globalRank map[string]int) chartData {
+func buildChart(hist *history, snaps []snapshot, emailToName map[string]string, maxBands int, globalRank map[string]int) chartData {
 	emailTotals := hist.sums
 	vals := make([]int, len(snaps))
 

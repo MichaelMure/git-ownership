@@ -1,6 +1,6 @@
 // git.go — git subprocess helpers and parallel streaming log parser.
 
-package main
+package owner
 
 import (
 	"bufio"
@@ -34,8 +34,8 @@ func gitCmdInput(dir, stdin string, args ...string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// CommitMeta is the metadata we need per commit.
-type CommitMeta struct {
+// commitMeta is the metadata we need per commit.
+type commitMeta struct {
 	Hash        string
 	AuthorEmail string
 	AuthorName  string
@@ -175,7 +175,7 @@ type fileDiff struct {
 // so that the main goroutine only applies the changes.
 type parsedCommit struct {
 	inherited []inheritedFile
-	meta      CommitMeta
+	meta      commitMeta
 	diffs     [][]fileDiff
 }
 
@@ -255,16 +255,16 @@ func readNUL(r *bufio.Reader) (string, error) {
 	return strings.TrimSuffix(s, "\x00"), err
 }
 
-func commitHeader(b string) (CommitMeta, error) {
+func commitHeader(b string) (commitMeta, error) {
 	fields := strings.SplitN(b, "\t", 4)
 	if len(fields) != 4 {
-		return CommitMeta{}, fmt.Errorf("git diff-tree: unexpected header %q", b)
+		return commitMeta{}, fmt.Errorf("git diff-tree: unexpected header %q", b)
 	}
 	t, err := time.Parse(time.RFC3339, fields[3])
 	if err != nil {
-		return CommitMeta{}, err
+		return commitMeta{}, err
 	}
-	return CommitMeta{fields[0], fields[1], fields[2], t}, nil
+	return commitMeta{fields[0], fields[1], fields[2], t}, nil
 }
 
 // Git C-quotes names containing tabs, newlines, quotes or backslashes.
@@ -406,7 +406,7 @@ func readPatches(ctx context.Context, repo string, commits []commit, paths []str
 // while one of its commit's children is still to be replayed, and handed over
 // to the last one, so that only the branches being replayed side by side are
 // held in memory. Author totals follow the main line. fn must not retain st.
-func streamLog(repo string, commits []commit, main map[string]int, workers int, filter *pathFilter, dirs []string, fn func(CommitMeta, *State) error) error {
+func streamLog(repo string, commits []commit, main map[string]int, workers int, filter *pathFilter, dirs []string, fn func(commitMeta, *replayState) error) error {
 	if len(commits) == 0 {
 		return nil
 	}
@@ -450,7 +450,7 @@ func streamLog(repo string, commits []commit, main map[string]int, workers int, 
 			children[p]++
 		}
 	}
-	states := make(map[string]*State)
+	states := make(map[string]*replayState)
 	base := newState(filter)
 	folders := make(map[string]map[string]int, len(dirs))
 	for _, d := range dirs {
@@ -470,17 +470,17 @@ func streamLog(repo string, commits []commit, main map[string]int, workers int, 
 				return fmt.Errorf("replay out of order: got %s, want %s", pc.meta.Hash, c.hash)
 			}
 
-			parents := make([]*State, len(c.parents))
+			parents := make([]*replayState, len(c.parents))
 			for j, p := range c.parents {
 				parents[j] = states[p]
 				if parents[j] == nil {
-					parents[j] = &State{index: base.index} // outside a shallow clone
+					parents[j] = &replayState{index: base.index} // outside a shallow clone
 				}
 			}
-			var st *State
+			var st *replayState
 			switch {
 			case len(parents) == 0:
-				st = &State{index: base.index}
+				st = &replayState{index: base.index}
 			case children[c.parents[0]] == 1:
 				st = parents[0] // last child: take it over
 			default:

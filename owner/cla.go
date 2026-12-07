@@ -9,7 +9,7 @@
 // each author is matched to an account from what the history shows (see
 // resolveCLA). An author that can't be matched is unknown, never unsigned.
 
-package main
+package owner
 
 import (
 	"bytes"

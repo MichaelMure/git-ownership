@@ -1,4 +1,4 @@
-package main
+package owner
 
 import (
 	"fmt"
@@ -60,7 +60,7 @@ func TestBinaryTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	i := 0
-	err = streamLog(dir, commits, mainLine(commits), 2, &pathFilter{}, nil, func(_ CommitMeta, st *State) error {
+	err = streamLog(dir, commits, mainLine(commits), 2, &pathFilter{}, nil, func(_ commitMeta, st *replayState) error {
 		if st.lines != want[i] || st.Totals[authors[i]] != want[i] {
 			t.Errorf("commit %d: lines %d, authors %v, want %d", i, st.lines, st.Totals, want[i])
 		}
@@ -126,7 +126,7 @@ func TestMergePlansTypeChangesPerFile(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = streamLog(dir, history, mainLine(history), 2, &pathFilter{}, nil, func(c CommitMeta, st *State) error {
+			err = streamLog(dir, history, mainLine(history), 2, &pathFilter{}, nil, func(c commitMeta, st *replayState) error {
 				if c.Hash == hash {
 					want := 1
 					if tc.inherited {

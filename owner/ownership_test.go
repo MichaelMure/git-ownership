@@ -1,4 +1,4 @@
-package main
+package owner
 
 import (
 	"maps"
@@ -201,7 +201,7 @@ func TestReplayMatchesBlame(t *testing.T) {
 	}
 	for _, workers := range []int{1, 3} {
 		var got map[string]int
-		err := streamLog(dir, commits, mainLine(commits), workers, &pathFilter{}, nil, func(c CommitMeta, st *State) error {
+		err := streamLog(dir, commits, mainLine(commits), workers, &pathFilter{}, nil, func(c commitMeta, st *replayState) error {
 			if c.Hash == commits[len(commits)-1].hash {
 				got = maps.Clone(st.Totals)
 			}
@@ -221,7 +221,7 @@ func TestForksPreserveFileVersions(t *testing.T) {
 	parent := newState(&pathFilter{})
 	base := parent.index.author("base")
 	for i := range pageSize*pageSize + 1 {
-		parent.setFile(strconv.Itoa(i), []Seg{{base, 1}})
+		parent.setFile(strconv.Itoa(i), []segment{{base, 1}})
 	}
 	child := parent.clone()
 	// The coordinator only attaches author totals to the main line.
@@ -229,18 +229,18 @@ func TestForksPreserveFileVersions(t *testing.T) {
 	other := child.index.author("other")
 	paths := []string{"0", strconv.Itoa(pageSize), strconv.Itoa(pageSize * pageSize)}
 	for _, p := range paths {
-		child.setFile(p, []Seg{{other, 2}})
+		child.setFile(p, []segment{{other, 2}})
 	}
 	parent.setFile("1", nil)
 	for _, p := range paths {
-		if got := parent.file(p); !slices.Equal(got, []Seg{{base, 1}}) {
+		if got := parent.file(p); !slices.Equal(got, []segment{{base, 1}}) {
 			t.Errorf("parent[%s] = %v", p, got)
 		}
-		if got := child.file(p); !slices.Equal(got, []Seg{{other, 2}}) {
+		if got := child.file(p); !slices.Equal(got, []segment{{other, 2}}) {
 			t.Errorf("child[%s] = %v", p, got)
 		}
 	}
-	if got := child.file("1"); !slices.Equal(got, []Seg{{base, 1}}) {
+	if got := child.file("1"); !slices.Equal(got, []segment{{base, 1}}) {
 		t.Errorf("parent deletion changed child: %v", got)
 	}
 }

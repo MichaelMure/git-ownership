@@ -1,6 +1,6 @@
 // ownership.go — run-length encoded per-file line ownership and repo state.
 
-package main
+package owner
 
 import (
 	"math"
@@ -8,15 +8,15 @@ import (
 	"strings"
 )
 
-// Seg is a run of N consecutive lines all owned by the same author.
-type Seg struct {
+// segment is a run of N consecutive lines all owned by the same author.
+type segment struct {
 	Author uint32
 	N      int
 }
 
 // mergeSegs collapses adjacent segments with the same author.
-func mergeSegs(in []Seg) []Seg {
-	out := make([]Seg, 0, len(in))
+func mergeSegs(in []segment) []segment {
+	out := make([]segment, 0, len(in))
 	for _, s := range in {
 		if s.N <= 0 {
 			continue
@@ -32,7 +32,7 @@ func mergeSegs(in []Seg) []Seg {
 
 // A file version is immutable. Branches share its runs until the file changes.
 type fileVersion struct {
-	runs  []Seg
+	runs  []segment
 	lines int
 }
 
@@ -73,7 +73,7 @@ type pageDirectory struct {
 	pages      [pageSize]*filePage
 }
 
-type State struct {
+type replayState struct {
 	index       *ownershipIndex
 	directories []*pageDirectory
 	generation  uint64
@@ -82,8 +82,8 @@ type State struct {
 	folders     map[string]map[string]int // selected directory → author totals
 }
 
-func newState(filter *pathFilter) *State {
-	return &State{
+func newState(filter *pathFilter) *replayState {
+	return &replayState{
 		index: &ownershipIndex{
 			filter:    filter,
 			paths:     make(map[string]int),
@@ -93,7 +93,7 @@ func newState(filter *pathFilter) *State {
 	}
 }
 
-func (st *State) clone() *State {
+func (st *replayState) clone() *replayState {
 	st.generation = st.index.nextGeneration()
 	child := *st
 	child.generation = st.index.nextGeneration()
@@ -101,7 +101,7 @@ func (st *State) clone() *State {
 	return &child
 }
 
-func (st *State) version(id int) *fileVersion {
+func (st *replayState) version(id int) *fileVersion {
 	top := id / (pageSize * pageSize)
 	if top >= len(st.directories) || st.directories[top] == nil {
 		return nil
@@ -113,7 +113,7 @@ func (st *State) version(id int) *fileVersion {
 	return page.files[id%pageSize]
 }
 
-func (st *State) file(path string) []Seg {
+func (st *replayState) file(path string) []segment {
 	if id, ok := st.index.paths[path]; ok {
 		if v := st.version(id); v != nil {
 			return v.runs
@@ -122,7 +122,7 @@ func (st *State) file(path string) []Seg {
 	return nil
 }
 
-func (st *State) write(id int, file *fileVersion) {
+func (st *replayState) write(id int, file *fileVersion) {
 	top := id / (pageSize * pageSize)
 	if top >= len(st.directories) {
 		st.directories = append(st.directories, make([]*pageDirectory, top+1-len(st.directories))...)
@@ -151,7 +151,7 @@ func (st *State) write(id int, file *fileVersion) {
 	page.files[id%pageSize] = file
 }
 
-func (st *State) setFile(path string, runs []Seg) {
+func (st *replayState) setFile(path string, runs []segment) {
 	id, known := st.index.paths[path]
 	if !known {
 		if len(runs) == 0 {
@@ -172,7 +172,7 @@ func (st *State) setFile(path string, runs []Seg) {
 	if st.index.filter.excluded(path) {
 		return
 	}
-	var removed []Seg
+	var removed []segment
 	if old != nil {
 		st.lines -= old.lines
 		removed = old.runs
@@ -210,12 +210,12 @@ func (st *State) setFile(path string, runs []Seg) {
 
 type fileChange struct {
 	from, to string
-	runs     []Seg
+	runs     []segment
 }
 
 // Read all source files before applying the changes. A rename can reuse a
 // path another file vacates in the same commit.
-func (st *State) replaceFiles(changes []fileChange) {
+func (st *replayState) replaceFiles(changes []fileChange) {
 	for _, c := range changes {
 		if c.from != "" && c.from != c.to {
 			st.setFile(c.from, nil)
@@ -228,11 +228,11 @@ func (st *State) replaceFiles(changes []fileChange) {
 	}
 }
 
-func (st *State) applyDiff(email string, diffs []fileDiff) {
+func (st *replayState) applyDiff(email string, diffs []fileDiff) {
 	author := st.index.author(email)
 	changes := make([]fileChange, 0, len(diffs))
 	for _, fd := range diffs {
-		var runs []Seg
+		var runs []segment
 		if fd.to != "" {
 			if fd.from != "" {
 				runs = st.file(fd.from)
@@ -248,9 +248,9 @@ func (st *State) applyDiff(email string, diffs []fileDiff) {
 
 // patchFile reads the original ownership runs in order, copying unchanged
 // spans and substituting the author for the added lines in each hunk.
-func patchFile(old []Seg, hunks []hunk, author uint32) []Seg {
-	out := make([]Seg, 0, len(old)+len(hunks))
-	add := func(s Seg) {
+func patchFile(old []segment, hunks []hunk, author uint32) []segment {
+	out := make([]segment, 0, len(old)+len(hunks))
+	add := func(s segment) {
 		if s.N == 0 {
 			return
 		}
@@ -265,7 +265,7 @@ func patchFile(old []Seg, hunks []hunk, author uint32) []Seg {
 		for pos < end && len(old) > 0 {
 			count := min(old[0].N-skipped, end-pos)
 			if keep {
-				add(Seg{old[0].Author, count})
+				add(segment{old[0].Author, count})
 			}
 			pos += count
 			skipped += count
@@ -282,7 +282,7 @@ func patchFile(old []Seg, hunks []hunk, author uint32) []Seg {
 		}
 		advance(start, true)
 		advance(start+h.oldCount, false)
-		add(Seg{author, h.newCount})
+		add(segment{author, h.newCount})
 	}
 	advance(math.MaxInt, true)
 	return out
@@ -294,10 +294,10 @@ func patchFile(old []Seg, hunks []hunk, author uint32) []Seg {
 // from a parent keeps that parent's owners; otherwise a line keeps its owner
 // from the first parent where it is unchanged. Lines found in no parent, such
 // as conflict resolutions, are the merge author's.
-func (st *State) applyMerge(email string, parents []*State, diffs [][]fileDiff, inherited []inheritedFile) {
+func (st *replayState) applyMerge(email string, parents []*replayState, diffs [][]fileDiff, inherited []inheritedFile) {
 	changes := make([]fileChange, 0, len(inherited))
 	for _, f := range inherited {
-		var runs []Seg
+		var runs []segment
 		if f.to != "" {
 			runs = parents[f.parent].file(f.source)
 		}
@@ -321,28 +321,28 @@ func (st *State) applyMerge(email string, parents []*State, diffs [][]fileDiff, 
 
 	// lines returns n lines of segs from line from, completed by author's if
 	// segs is too short (only when the state has drifted from the repo).
-	lines := func(segs []Seg, from, n int) []Seg {
+	lines := func(segs []segment, from, n int) []segment {
 		out := segRange(segs, from, n)
 		if got := segsLen(out); got < n {
-			out = append(out, Seg{author, n - got})
+			out = append(out, segment{author, n - got})
 		}
 		return out
 	}
 	// owners returns the owners of lines [from, to) of the merge's file,
 	// looking for them in parents j and after.
-	var owners func(file string, j, from, to int) []Seg
-	owners = func(file string, j, from, to int) []Seg {
+	var owners func(file string, j, from, to int) []segment
+	owners = func(file string, j, from, to int) []segment {
 		if from >= to {
 			return nil
 		}
 		if j == len(parents) {
-			return []Seg{{author, to - from}}
+			return []segment{{author, to - from}}
 		}
 		fd := changed[j][file]
 		if fd == nil { // same file in parent j
 			return lines(parents[j].file(file), from, to-from)
 		}
-		var out []Seg
+		var out []segment
 		for _, p := range lineMap(fd.hunks, from, to) {
 			if p.old < 0 {
 				out = append(out, owners(file, j+1, p.from, p.to)...)
@@ -356,7 +356,7 @@ func (st *State) applyMerge(email string, parents []*State, diffs [][]fileDiff, 
 	// asIs returns the owners of the merge's file fd.to if its content is a
 	// parent's, as is: from the first such parent at the same path, else from
 	// the first one under another path.
-	asIs := func(fd fileDiff) ([]Seg, bool) {
+	asIs := func(fd fileDiff) ([]segment, bool) {
 		if fd.to == "" {
 			return nil, false
 		}
@@ -388,11 +388,11 @@ func (st *State) applyMerge(email string, parents []*State, diffs [][]fileDiff, 
 		if segs, ok := asIs(fd); ok {
 			c.runs = segs
 		} else if fd.to != "" {
-			var old []Seg
+			var old []segment
 			if fd.from != "" {
 				old = st.file(fd.from)
 			}
-			var segs []Seg
+			var segs []segment
 			for _, p := range lineMap(fd.hunks, 0, math.MaxInt) {
 				if p.old < 0 {
 					segs = append(segs, owners(fd.to, 1, p.from, p.to)...)
@@ -447,13 +447,13 @@ func lineMap(hunks []hunk, from, to int) []linePiece {
 }
 
 // segRange returns the segments covering n lines from line from.
-func segRange(segs []Seg, from, n int) []Seg {
+func segRange(segs []segment, from, n int) []segment {
 	end := from + n
-	var out []Seg
+	var out []segment
 	pos := 0
 	for _, s := range segs {
 		if lo, hi := max(pos, from), min(pos+s.N, end); lo < hi {
-			out = append(out, Seg{s.Author, hi - lo})
+			out = append(out, segment{s.Author, hi - lo})
 		}
 		if pos += s.N; pos >= end {
 			break
@@ -462,7 +462,7 @@ func segRange(segs []Seg, from, n int) []Seg {
 	return out
 }
 
-func segsLen(segs []Seg) int {
+func segsLen(segs []segment) int {
 	n := 0
 	for _, s := range segs {
 		n += s.N

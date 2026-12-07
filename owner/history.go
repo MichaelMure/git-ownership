@@ -1,4 +1,4 @@
-package main
+package owner
 
 type changeAt struct {
 	pos   int
