@@ -65,9 +65,16 @@
     .roster-scroll { overflow-y: auto; flex: 1; min-height: 0; }
     .roster-row {
       display: grid; align-items: baseline; gap: .5rem;
-      grid-template-columns: 2.2rem minmax(0,1fr) 5.5rem 4.2rem 4.4rem 5.2rem 5.2rem;
+      grid-template-columns: 2.2rem minmax(0,1fr) 5.5rem 4.2rem 4.4rem 5.2rem 5.2rem 1.2rem;
       padding: .28rem .6rem; border-radius: .35rem; font-size: .78rem; color: #cbd5e1;
     }
+    /* exclude an author: shown on the row under the pointer */
+    .roster-excl {
+      visibility: hidden; text-align: center; color: #64748b; cursor: pointer;
+    }
+    .roster-row:hover .roster-excl { visibility: visible; }
+    .roster-excl:hover { color: #e94560; }
+    .roster-excl.off, .roster-excl.off:hover { color: #334155; cursor: default; }
     .roster-row.head {
       position: sticky; top: 0; z-index: 2; background: #1e293b; border-radius: 0;
       color: #64748b; font-size: .68rem; text-transform: uppercase; letter-spacing: .04em;
@@ -99,12 +106,29 @@
     /* column priority as the pane narrows (the 420px author panel squeezes it) */
     .roster-pane.narrow .col-last { display: none; }
     .roster-pane.narrow .roster-row {
-      grid-template-columns: 2.2rem minmax(0,1fr) 5.5rem 4.2rem 4.4rem 5.2rem;
+      grid-template-columns: 2.2rem minmax(0,1fr) 5.5rem 4.2rem 4.4rem 5.2rem 1.2rem;
     }
     .roster-pane.tiny .col-first { display: none; }
     .roster-pane.tiny .roster-row {
-      grid-template-columns: 2.2rem minmax(0,1fr) 5.5rem 4.2rem 4.4rem;
+      grid-template-columns: 2.2rem minmax(0,1fr) 5.5rem 4.2rem 4.4rem 1.2rem;
     }
+
+    /* exclusions: what the figures leave out, each one removable */
+    .exclusions {
+      display: flex; flex-wrap: wrap; align-items: center; gap: .4rem;
+      flex-shrink: 0; font-size: .75rem; color: #94a3b8;
+    }
+    .excl-chip {
+      display: inline-flex; align-items: center; gap: .35rem; white-space: nowrap;
+      background: #0f172a; border: 1px solid #475569; border-radius: 1rem;
+      padding: .1rem .25rem .1rem .6rem; color: #e2e8f0;
+    }
+    .excl-chip.idle { opacity: .45; } /* changes nothing in this view */
+    .excl-x {
+      background: none; border: none; color: #64748b; cursor: pointer;
+      font-family: inherit; font-size: .85rem; line-height: 1; padding: 0 .2rem;
+    }
+    .excl-x:hover { color: #e2e8f0; }
 
     /* pinned-snapshot bar */
     .pin-bar {
@@ -185,6 +209,16 @@
     .folder-item.active:hover { background: #1e3a5f; }
     .folder-item.ancestor { color: #64748b; cursor: default; }
     .folder-item.ancestor:hover { background: transparent; }
+    /* excluded, or inside an excluded folder: not viewable until restored */
+    .folder-item.excluded, .folder-item.covered { color: #475569; cursor: default; }
+    .folder-item.excluded .folder-name { text-decoration: line-through; }
+    .folder-excl {
+      margin-left: auto; padding-left: 1.5rem; font-size: .7rem; color: #64748b;
+      visibility: hidden; cursor: pointer;
+    }
+    .folder-item:hover .folder-excl, .folder-item.excluded .folder-excl { visibility: visible; }
+    .folder-excl:hover { color: #e2e8f0; }
+    .folder-item.excluded .folder-excl { color: #60a5fa; }
     .tree-pfx { color: #475569; }
 
     /* author info panel */
@@ -206,6 +240,14 @@
     .panel-color-bar { height: 3px; border-radius: 2px; margin-bottom: .25rem; }
     .panel-name { font-size: 1rem; font-weight: 600; color: #f1f5f9; word-break: break-all; }
     .panel-email { font-size: .75rem; color: #94a3b8; word-break: break-all; }
+    .panel-excl {
+      align-self: flex-start; margin-top: .3rem;
+      background: #0f172a; border: 1px solid #475569; border-radius: .4rem;
+      color: #94a3b8; font-family: inherit; font-size: .72rem;
+      padding: .25rem .55rem; cursor: pointer; transition: border-color .15s, color .15s;
+    }
+    .panel-excl:hover { border-color: #e94560; color: #fff; }
+    .panel-excl.off, .panel-excl.off:hover { border-color: #334155; color: #475569; cursor: default; }
     .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; flex-shrink: 0; }
     .stat {
       background: #0f172a; border-radius: .5rem; padding: .6rem .7rem;
@@ -323,6 +365,7 @@
           </div>
         </div>
       </div>
+      <div class="exclusions" id="exclusions" style="display:none"></div>
       <div class="chart-wrap"><canvas id="chart"></canvas></div>
       <div class="pin-bar">
         <button class="pin-btn" id="pin-first" onclick="setPin(0)"
@@ -363,6 +406,8 @@
         <div class="panel-color-bar" id="panel-color-bar"></div>
         <div class="panel-name"  id="panel-name"></div>
         <div class="panel-email" id="panel-email"></div>
+        <button class="panel-excl" id="panel-excl" onclick="excludeFromPanel()"
+                style="display:none">⊘ exclude</button>
       </div>
       <div class="stats-grid" id="panel-stats"></div>
       <div id="panel-sparkline-wrap" class="sparkline-wrap"><canvas id="sparkline"></canvas></div>
@@ -409,57 +454,103 @@
              st.label + '</span>';
     }
 
-    // ── combined folders ──────────────────────────────────────────────────────
-    // A folder whose lines all sit in charted subfolders ships without a chart
-    // of its own (see pickFolders in Go): it is rebuilt here as their sum.
-    // Graphed authors sum exactly: every folder graphs its authors in the same
-    // whole-repo order up to --max-graph, so an author graphed in the sum is
-    // graphed in each subfolder too. Tail authors carry no series, so their
-    // peak stays unknown unless every subfolder happens to graph them.
-    (() => {
-      const root = FOLDERS[0].chart;
-      const len  = root.labels.length;
-      const key  = name => name.trim().toLowerCase();
-      const rank = new Map();
-      root.datasets.forEach(ds => rank.set(key(ds.label), rank.size));
-      (root.members || []).forEach(m => rank.set(key(m.name), rank.size));
-      // --max-graph isn't embedded, but the root shows whether it was reached.
-      const cap  = root.members && root.members.length ? root.datasets.length : Infinity;
-      const date = i => root.labels[i].slice(0, 10);
+    // ── combining charts ──────────────────────────────────────────────────────
+    // The page derives the charts it doesn't ship by adding and subtracting
+    // the ones it does:
+    //  - a folder whose lines all sit in charted subfolders ships without a
+    //    chart of its own (see pickFolders in Go): it is their sum;
+    //  - an excluded folder is subtracted from every view holding it;
+    //  - an excluded person is dropped from the view and from its totals.
+    // Graphed authors stay exact through all of it: every folder graphs its
+    // authors in the same whole-repo order up to --max-graph, so an author
+    // graphed in a folder is graphed in each folder inside it too. Tail
+    // authors carry no series: a sum keeps their dates, and their peak only
+    // when one chart holds all their lines; a difference keeps only their
+    // current lines.
+    const nameKey = name => name.trim().toLowerCase();
+    const ROOT = FOLDERS[0].chart;
+    // The authors graphed in the whole repo, by name key. Only they can be
+    // excluded: they're graphed wherever they have lines, so their series can
+    // be taken out of any view.
+    const ROOT_GRAPHED = new Map(ROOT.datasets.map(ds => [nameKey(ds.label), ds]));
 
-      function combine(parts) {
+    // combine sums the charts of terms, [{ chart, sign }], leaving out the
+    // graphed authors whose name keys are in drop.
+    const combine = (() => {
+      const len  = ROOT.labels.length;
+      const rank = new Map();
+      ROOT.datasets.forEach(ds => rank.set(nameKey(ds.label), rank.size));
+      (ROOT.members || []).forEach(m => rank.set(nameKey(m.name), rank.size));
+      // --max-graph isn't embedded, but the root shows whether it was reached.
+      const cap  = ROOT.members && ROOT.members.length ? ROOT.datasets.length : Infinity;
+      const date = i => ROOT.labels[i].slice(0, 10);
+
+      return function combine(terms, drop = new Set()) {
         const totalAbs = new Array(len).fill(0);
-        const cla      = root.cla ? {} : undefined;
-        for (const st in root.cla) cla[st] = new Array(len).fill(0);
-        const authors  = new Map(); // normalised name → running sum
-        const author = (name, email) => {
-          let a = authors.get(key(name));
-          if (!a) authors.set(key(name), a = {
+        const cla      = ROOT.cla ? {} : undefined;
+        for (const st in ROOT.cla) cla[st] = new Array(len).fill(0);
+        const authors  = new Map(); // name key → running sum
+        const author = (name, email, sign) => {
+          let a = authors.get(nameKey(name));
+          if (!a) authors.set(nameKey(name), a = {
             name, emails: new Set(), abs: new Array(len).fill(0), style: null, tail: [],
+            neg: false, // a subtracted chart holds lines of theirs
           });
           email.split(', ').forEach(e => e && a.emails.add(e));
+          if (sign < 0) a.neg = true;
           return a;
         };
-        for (const c of parts) {
-          for (let i = 0; i < len; i++) totalAbs[i] += c.totalAbs[i] || 0;
+        for (const { chart: c, sign } of terms) {
+          for (let i = 0; i < len; i++) totalAbs[i] += sign * (c.totalAbs[i] || 0);
           for (const st in cla)
-            for (let i = 0; i < len; i++) cla[st][i] += c.cla[st][i] || 0;
+            for (let i = 0; i < len; i++) cla[st][i] += sign * (c.cla[st][i] || 0);
           for (const ds of c.datasets) {
-            const a = author(ds.label, ds.email);
+            const a = author(ds.label, ds.email, sign);
             a.style = a.style || ds;
-            for (let i = 0; i < len; i++) a.abs[i] += ds.absData[i] || 0;
+            for (let i = 0; i < len; i++) a.abs[i] += sign * (ds.absData[i] || 0);
           }
-          for (const m of c.members || []) author(m.name, m.email).tail.push(m);
+          for (const m of c.members || []) author(m.name, m.email, sign).tail.push({ m, sign });
+        }
+        // Whether the totals are those of one chart, which its tail
+        // authors' peak shares were measured against.
+        let sameTotals = terms.length === 1;
+        // Only a series can be taken out at every snapshot: a tail author
+        // stays, though drop only ever names authors graphed everywhere.
+        for (const [k, a] of authors) {
+          if (!drop.has(k) || a.tail.length) continue;
+          const st = claOf(a.name).s;
+          for (let i = 0; i < len; i++) {
+            totalAbs[i] -= a.abs[i];
+            if (cla && cla[st]) cla[st][i] -= a.abs[i];
+          }
+          authors.delete(k);
+          sameTotals = false;
         }
 
+        const finalOf = a => a.abs[len - 1] +
+          a.tail.reduce((s, t) => s + t.sign * t.m.finalLines, 0);
         const datasets = [], members = [];
         const ordered = [...authors.entries()]
+          // Authors whose lines were all subtracted are no longer in the view.
+          .filter(([, a]) => !a.neg || (a.tail.length ? finalOf(a) > 0 : a.abs.some(v => v > 0)))
           .sort((x, y) => (rank.get(x[0]) ?? 1e9) - (rank.get(y[0]) ?? 1e9));
         ordered.forEach(([, a], pos) => {
           const email = [...a.emails].sort().join(', ');
           const pct = a.abs.map((v, i) => totalAbs[i] > 0 ? v / totalAbs[i] * 100 : 0);
           if (pos < cap && !a.tail.length) {
             datasets.push({ ...a.style, label: a.name, email, absData: a.abs, pctData: pct });
+            return;
+          }
+          if (a.neg && a.tail.length) {
+            // Their lines in the view are a difference: known now, not over time.
+            members.push({ name: a.name, email, finalLines: finalOf(a),
+                           peakLines: null, peakShare: null, firstDate: '', lastDate: '' });
+            return;
+          }
+          if (!a.style && a.tail.length === 1) {
+            // All their lines come from one chart, which measured them.
+            const m = a.tail[0].m;
+            members.push({ ...m, name: a.name, email, peakShare: sameTotals ? m.peakShare : null });
             return;
           }
           // Same first/last rules as Go's members (chart.go); the tail
@@ -473,31 +564,31 @@
             peakShare = Math.max(peakShare, pct[i]);
             prev = v;
           }
-          for (const m of a.tail) {
+          for (const { m } of a.tail) {
             if (m.firstDate && (!first || m.firstDate < first)) first = m.firstDate;
             if (m.lastDate && m.lastDate > last) last = m.lastDate;
           }
           const exact = !a.tail.length;
           members.push({
             name: a.name, email,
-            finalLines: a.abs[len - 1] + a.tail.reduce((s, m) => s + m.finalLines, 0),
+            finalLines: finalOf(a),
             peakLines:  exact ? peak : null,
             peakShare:  exact ? peakShare : null,
             firstDate:  first, lastDate: last,
           });
         });
-        return { labels: root.labels, datasets, totalAbs, members, cla };
-      }
-
-      for (const f of FOLDERS) {
-        if (!f.combined) continue;
-        // Charts can nest: only the outermost ones inside f add up to f.
-        const inside = FOLDERS.filter(p => !p.combined && p.path.startsWith(f.path + '/'));
-        f.chart = combine(inside
-          .filter(p => !inside.some(q => p.path.startsWith(q.path + '/')))
-          .map(p => p.chart));
-      }
+        return { labels: ROOT.labels, datasets, totalAbs, members, cla };
+      };
     })();
+
+    for (const f of FOLDERS) {
+      if (!f.combined) continue;
+      // Charts can nest: only the outermost ones inside f add up to f.
+      const inside = FOLDERS.filter(p => !p.combined && p.path.startsWith(f.path + '/'));
+      f.chart = combine(inside
+        .filter(p => !inside.some(q => p.path.startsWith(q.path + '/')))
+        .map(p => ({ chart: p.chart, sign: 1 })));
+    }
 
     let DATA = FOLDERS[0].chart;
     let mode  = 'abs';
@@ -513,6 +604,34 @@
     // the last snapshot, which is the one people ask about most.
     let pinIdx = DATA.labels.length - 1;
 
+    // ── exclusions ────────────────────────────────────────────────────────────
+    // People and folders the figures leave out, in every view: totals and
+    // shares are recomputed without them. Not kept across reloads, so the
+    // page always opens on the whole history.
+    const excludedPeople  = new Map(); // name key → name, for authors graphed in the whole repo
+    const excludedFolders = new Set(); // folder paths, among FOLDERS
+    const NO_EXCLUDE = 'Only the authors graphed in the whole repo can be excluded: ' +
+                       'raise --max-graph to graph more';
+
+    // The excluded folders inside the current view, leaving out those inside
+    // another one: subtracting both would count it twice.
+    function excludedInView() {
+      const path   = FOLDERS[currentFolderIdx].path;
+      const inside = [...excludedFolders].filter(p => path === '/' || p.startsWith(path + '/'));
+      return inside.filter(p => !inside.some(q => p.startsWith(q + '/')));
+    }
+
+    // The chart of the current view, exclusions applied.
+    function deriveData() {
+      const chart  = FOLDERS[currentFolderIdx].chart;
+      const folders = excludedInView();
+      if (!folders.length && !excludedPeople.size) return chart;
+      return combine(
+        [{ chart, sign: 1 },
+         ...folders.map(p => ({ chart: FOLDERS.find(f => f.path === p).chart, sign: -1 }))],
+        new Set(excludedPeople.keys()));
+    }
+
     // ── displayDatasets ───────────────────────────────────────────────────────
     // Returns the top-currentBands individual datasets plus a synthetic Others
     // band aggregating the rest. JS owns the Others grouping; Go only stores
@@ -524,10 +643,11 @@
       const major = all.slice(0, n);
       const minor = all.slice(n);
 
-      // Compute how many lines/pct belong to authors excluded from the data
-      // entirely (beyond --max-graph). These must be added to Others so that
-      // the % share view always sums to 100%.
-      const len = all[0].absData.length;
+      // Compute how many lines/pct belong to authors with no series at all
+      // (beyond --max-graph). These must be added to Others so that the
+      // % share view always sums to 100%. Every author of a view may be
+      // excluded, so the length comes from the labels.
+      const len = DATA.labels.length;
       const othersAbs = new Array(len).fill(0);
       const othersPct = new Array(len).fill(0);
       for (const ds of minor) {
@@ -696,7 +816,7 @@
     // between commit and time modes (overlapping fills would wash colours out).
     function makeChartDatasets() {
       const dds     = displayDatasets();
-      const order   = xMode === 'time' ? timeOrder : dds[0].absData.map((_, i) => i);
+      const order   = xMode === 'time' ? timeOrder : DATA.labels.map((_, i) => i);
       const n       = order.length;
       const cumulative = new Float64Array(n);
       return dds.map((ds, dsIdx) => {
@@ -868,7 +988,7 @@
     let rosterSort = { key: 'lines', dir: 'desc' };
     let tailOpen   = false;
     let lastRoster = null;       // last rendered model, so exports match the view
-    const metaCache = new Map(); // folderIdx → per-dataset {first,last}
+    const metaCache = new WeakMap(); // chart → per-dataset {first,last}
 
     function esc(s) {
       return String(s == null ? '' : s)
@@ -880,7 +1000,7 @@
     // count grew. Deliberately the same rule Go uses for members (chart.go), or
     // the two halves of the table would disagree under identical headings.
     function datasetMeta() {
-      let m = metaCache.get(currentFolderIdx);
+      let m = metaCache.get(DATA);
       if (m) return m;
       m = DATA.datasets.map(ds => {
         let first = '', last = '', prev = 0;
@@ -892,7 +1012,7 @@
         }
         return { first, last };
       });
-      metaCache.set(currentFolderIdx, m);
+      metaCache.set(DATA, m);
       return m;
     }
 
@@ -972,6 +1092,9 @@
           (showCum ? cum.toFixed(1) + '%' : '·') + '</span>' +
         '<span class="roster-n col-first roster-dim">' + esc(r.first || '—') + '</span>' +
         '<span class="roster-n col-last roster-dim">'  + esc(r.last  || '—') + '</span>' +
+        (canExclude(r)
+          ? '<span class="roster-excl" title="Exclude ' + esc(r.name) + ' from every view">⊘</span>'
+          : '<span class="roster-excl off" title="' + esc(NO_EXCLUDE) + '">⊘</span>') +
         '</div>';
     }
 
@@ -990,6 +1113,7 @@
         '<span class="roster-n">cum.</span>' +
         th('first', 'first', 'roster-n col-first') +
         th('last',  'last',  'roster-n col-last') +
+        '<span></span>' +
         '</div>';
     }
 
@@ -1098,6 +1222,10 @@
       if (!row || !lastRoster) return;
       const r = lastRoster.display[+row.dataset.i];
       if (!r) return;
+      if (e.target.closest('.roster-excl')) {
+        if (canExclude(r)) excludePerson(r.name);
+        return; // a disabled one only explains itself
+      }
       if (r.member) showMemberPanel(r.member);
       else showRawPanel(r.rawIdx);
     });
@@ -1142,10 +1270,12 @@
       const path = FOLDERS[currentFolderIdx].path;
       const pipe = v => String(v).replace(/\|/g, '\\|');
       const align = EXPORT_COLS.map((_, i) => (i === 0 || (i >= 3 && i <= 5)) ? '---:' : '---');
+      const excl = exclusionList().filter(x => x.active).map(x => x.label);
       return [
         '**' + REPO + '** · ' + (path === '/' ? 'whole repo' : path) +
           ' · at `' + lbl.slice(11) + '` (' + lbl.slice(0, 10) + ') · ' +
-          m.total.toLocaleString() + ' lines',
+          m.total.toLocaleString() + ' lines' +
+          (excl.length ? ' · excluding ' + excl.join(', ') : ''),
         '',
         '| ' + EXPORT_COLS.join(' | ') + ' |',
         '|' + align.join('|') + '|',
@@ -1191,9 +1321,11 @@
       const card = document.querySelector('.card');
       const cs   = getComputedStyle(card);
       const gap  = parseFloat(cs.rowGap || cs.gap || 0) || 0;
+      const strip = document.getElementById('exclusions');
       const fixed = document.querySelector('.card-toolbar').offsetHeight +
                     document.querySelector('.pin-bar').offsetHeight +
-                    document.getElementById('split-divider').offsetHeight;
+                    document.getElementById('split-divider').offsetHeight +
+                    (strip.style.display === 'none' ? 0 : strip.offsetHeight + gap);
       return Math.max(0, card.clientHeight
         - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom)
         - gap * 4 - fixed);
@@ -1547,13 +1679,14 @@
     // ── folder selector ───────────────────────────────────────────────────────
     function selectFolder(idx) {
       currentFolderIdx = idx;
-      DATA = FOLDERS[idx].chart;
+      DATA = deriveData();
       tailOpen = false; // a different folder has a different tail
       selectedKey = null; // the panel is closed just below
       searchIdx = buildSearchIdx();
       document.getElementById('author-count').textContent = headAuthorCount().toLocaleString();
       document.getElementById('author-panel').classList.add('hidden');
       if (sparkChart) { sparkChart.destroy(); sparkChart = null; }
+      renderExclusions(); // which of them touch this view
       updateFolderBtn();
       applyXMode();
     }
@@ -1625,6 +1758,7 @@
       // "/" entry — always at the top, no tree connectors
       html += `<div class="folder-item${currentFolderIdx === 0 ? ' active' : ''}" data-idx="0">/ &nbsp;<span style="color:#64748b;font-size:.72rem">whole repo</span></div>`;
 
+      const current = FOLDERS[currentFolderIdx].path;
       treeNodes.forEach((n, ti) => {
         const name = n.path.split('/').pop();
         let prefix = '';
@@ -1633,9 +1767,23 @@
         const connector = isLastSibling(ti) ? '└── ' : '├── ';
         const isActive   = n.folderIdx === currentFolderIdx;
         const isAncestor = n.folderIdx < 0;
-        const cls = 'folder-item' + (isActive ? ' active' : '') + (isAncestor ? ' ancestor' : '');
-        const idx = n.folderIdx >= 0 ? `data-idx="${n.folderIdx}"` : '';
-        html += `<div class="${cls}" ${idx}><span class="tree-pfx">${prefix}${connector}</span>${name}/</div>`;
+        const excluded   = excludedFolders.has(n.path);
+        const covered    = [...excludedFolders].some(p => n.path.startsWith(p + '/'));
+        // Neither the view nor a folder holding it can go: nothing would be
+        // left to show. A folder with no chart has nothing to subtract.
+        const holdsView  = current === n.path || current.startsWith(n.path + '/');
+        const cls = 'folder-item' + (isActive ? ' active' : '') +
+          (excluded ? ' excluded' : covered ? ' covered' : isAncestor ? ' ancestor' : '');
+        const idx = n.folderIdx >= 0 && !excluded && !covered ? `data-idx="${n.folderIdx}"` : '';
+        const title = excluded ? ' title="Excluded: restore it to view it"'
+                    : covered  ? ' title="Inside an excluded folder"' : '';
+        const toggle = n.folderIdx > 0 && !covered && !holdsView
+          ? `<span class="folder-excl" data-excl="${esc(n.path)}" title="${excluded
+              ? 'Bring its lines back into every view' : 'Leave its lines out of every view holding it'
+            }">${excluded ? 'restore' : 'exclude'}</span>`
+          : '';
+        html += `<div class="${cls}" ${idx}${title}><span class="tree-pfx">${prefix}${connector}</span>` +
+                `<span class="folder-name">${esc(name)}/</span>${toggle}</div>`;
       });
 
       const menu = document.getElementById('folder-menu');
@@ -1647,6 +1795,115 @@
           document.getElementById('folder-btn').classList.remove('open');
         });
       });
+      menu.querySelectorAll('.folder-excl').forEach(el => {
+        el.addEventListener('click', e => {
+          e.stopPropagation(); // neither select the folder nor close the menu
+          toggleFolderExclusion(el.dataset.excl);
+        });
+      });
+    }
+
+    // ── exclusion controls ────────────────────────────────────────────────────
+    // Whether the roster row r is an author that can be excluded.
+    function canExclude(r) { return !r.member && ROOT_GRAPHED.has(nameKey(r.name)); }
+
+    function excludePerson(name) {
+      const k = nameKey(name);
+      excludedPeople.set(k, ROOT_GRAPHED.get(k).label);
+      refreshView();
+    }
+
+    function toggleFolderExclusion(path) {
+      if (!excludedFolders.delete(path)) excludedFolders.add(path);
+      refreshView();
+    }
+
+    function clearExclusions() {
+      excludedPeople.clear();
+      excludedFolders.clear();
+      refreshView();
+    }
+
+    function excludeFromPanel() {
+      if (document.getElementById('panel-excl').classList.contains('off')) return;
+      const ds = DATA.datasets[+document.getElementById('author-panel').dataset.authorIdx];
+      if (ds) excludePerson(ds.label);
+    }
+
+    // Every exclusion, and whether it changes the current view: a folder
+    // outside the view or inside another excluded one doesn't, nor does a
+    // person with no lines in it.
+    function exclusionList() {
+      const inView = new Set(excludedInView());
+      const here   = FOLDERS[currentFolderIdx].chart.datasets;
+      return [
+        ...[...excludedPeople].map(([k, name]) => ({
+          kind: 'person', key: k, label: name, color: ROOT_GRAPHED.get(k).borderColor,
+          active: here.some(ds => nameKey(ds.label) === k),
+        })),
+        ...[...excludedFolders].map(p => ({
+          kind: 'folder', key: p, label: p + '/', active: inView.has(p),
+        })),
+      ];
+    }
+
+    // The strip under the toolbar: what the figures leave out, at all times.
+    function renderExclusions() {
+      const list  = exclusionList();
+      const strip = document.getElementById('exclusions');
+      strip.style.display = list.length ? '' : 'none';
+      if (!list.length) { strip.innerHTML = ''; return; }
+      strip.innerHTML = '<span>excluded:</span>' + list.map(x =>
+        '<span class="excl-chip' + (x.active ? '' : ' idle') + '"' +
+          (x.active ? '' : ' title="Changes nothing in this view"') + '>' +
+        (x.color ? '<i class="roster-chip" style="background:' + esc(x.color) + '"></i>' : '') +
+        esc(x.label) +
+        '<button class="excl-x" data-kind="' + x.kind + '" data-key="' + esc(x.key) + '"' +
+          ' title="Restore ' + esc(x.label) + '">×</button>' +
+        '</span>').join('') +
+        (list.length > 1
+          ? '<button class="excl-x" data-clear title="Restore everything">clear all</button>' : '');
+    }
+
+    document.getElementById('exclusions').addEventListener('click', e => {
+      const b = e.target.closest('.excl-x');
+      if (!b) return;
+      if ('clear' in b.dataset) { clearExclusions(); return; }
+      if (b.dataset.kind === 'person') excludedPeople.delete(b.dataset.key);
+      else excludedFolders.delete(b.dataset.key);
+      refreshView();
+    });
+
+    // Rederive the view after the exclusions changed. The panel follows its
+    // author by name, since dataset indices shift; an aggregate's panel, whose
+    // list just changed under it, closes.
+    function refreshView() {
+      const panel = document.getElementById('author-panel');
+      const open  = !panel.classList.contains('hidden');
+      let name = null;
+      if (open && selectedKey) {
+        const r = selectedKey[0] === 'd'
+          ? DATA.datasets[+selectedKey.slice(1)]
+          : (DATA.members || []).find(m => 'm' + (m.email || m.name) === selectedKey);
+        name = r ? (r.label || r.name) : null;
+      }
+
+      DATA = deriveData();
+      searchIdx = buildSearchIdx();
+      document.getElementById('author-count').textContent = headAuthorCount().toLocaleString();
+      renderExclusions();
+
+      if (open) {
+        const k = name && nameKey(name);
+        const i = k ? DATA.datasets.findIndex(ds => nameKey(ds.label) === k) : -1;
+        const m = k && i < 0 ? (DATA.members || []).find(m => nameKey(m.name) === k) : null;
+        if (i >= 0) showRawPanel(i);
+        else if (m) showMemberPanel(m);
+        else closePanel();
+      }
+      if (!document.getElementById('folder-menu').classList.contains('hidden')) renderFolderMenu();
+      applySplit(); // the strip takes its room from the roster
+      applyXMode();
     }
 
     // Initialise folder dropdown (hidden when only one folder).
@@ -1684,6 +1941,7 @@
         claStat(m.name);
       document.getElementById('panel-sparkline-wrap').style.display = 'none';
       document.getElementById('panel-members-wrap').style.display   = 'none';
+      document.getElementById('panel-excl').style.display = 'none';
       document.getElementById('panel-hint').textContent = 'not graphed — increase --max-graph to show';
       if (sparkChart) { sparkChart.destroy(); sparkChart = null; }
 
@@ -1739,6 +1997,7 @@
       document.getElementById('panel-email').textContent = '';
       document.getElementById('panel-stats').innerHTML   = stats;
       document.getElementById('panel-sparkline-wrap').style.display = 'none';
+      document.getElementById('panel-excl').style.display = 'none';
       if (sparkChart) { sparkChart.destroy(); sparkChart = null; }
 
       rows.sort((a, b) => b.lines - a.lines);
@@ -1797,6 +2056,11 @@
 
       document.getElementById('panel-sparkline-wrap').style.display = '';
       document.getElementById('panel-members-wrap').style.display   = 'none';
+      const excl = document.getElementById('panel-excl');
+      const canGo = ROOT_GRAPHED.has(nameKey(ds.label));
+      excl.style.display = '';
+      excl.classList.toggle('off', !canGo);
+      excl.title = canGo ? 'Leave their lines out of every view' : NO_EXCLUDE;
       document.getElementById('panel-hint').textContent =
         inOthers(rawIdx) ? 'part of Others — increase bands to show individually' : 'own line count over time';
       drawSparkline(rawIdx);

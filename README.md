@@ -121,6 +121,11 @@ internet access required.
   above it, so big folders get broken down before small ones are shown. A folder whose lines all
   sit in broken-down subfolders is offered too, as their sum, at no cost in file size
 - **Search** by name or email to jump to any author
+- **Exclude** an author (⊘ in the table or the author panel) or a folder (in the folder dropdown)
+  to leave their lines out of every view: totals and shares are recomputed without them, which
+  for a folder matches running again with `--exclude`. Only the authors graphed in the whole
+  repo can be excluded (see `--max-graph`). Exclusions are listed under the toolbar, and reset
+  on reload
 - **CLA** (when the repository has a `.clabot`, see below) groups the lines by whether their
   author signed: click a band for its authors. The table shows each author's status
 
